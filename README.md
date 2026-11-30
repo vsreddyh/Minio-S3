@@ -65,11 +65,13 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   Sort toggle: Recent (newest first) vs Top (likes desc, views break ties —
   a UI ordering, not the worker's decayed tiering score). All calls use
   the build-time `VITE_API_BASE_URL`, so tunnel URLs work unmodified.
-- `POST /auth/register` / `POST /auth/login` (username 3-32 chars
-  `[A-Za-z0-9_-]`, password 8+ chars, argon2-hashed) return a bearer JWT
-  (`JWT_SECRET` from env — set it so restarts don't invalidate tokens;
-  unset means a random per-boot secret with a loud warning; long-lived
-  `JWT_EXPIRY_HOURS`, default 720). The gallery prompts anonymous likers
+- `POST /auth/register` (username 3-32 chars `[A-Za-z0-9_-]`, password 8+
+  chars, argon2-hashed; reserved names rejected) and `POST /auth/login`
+  return a bearer JWT (`JWT_SECRET` from env — set it so restarts don't
+  invalidate tokens; unset means a random per-boot secret with a loud
+  warning; long-lived `JWT_EXPIRY_HOURS`, default 720). Login accepts any
+  non-empty credentials shape and answers 401 generically (no
+  user-enumeration); the gallery prompts anonymous likers
   to sign in; the token persists in `localStorage` across refreshes.
 - `GET /health` pings all four backing services. Overall status is `degraded`
   (HTTP 503) whenever any service reports `error`; when every service is

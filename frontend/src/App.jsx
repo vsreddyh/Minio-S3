@@ -51,6 +51,13 @@ function App() {
     setAuth(null);
   };
 
+  const handleAuthExpired = () => {
+    // Dead token (expired, revoked, or rotated server-side): drop it so
+    // the header stops claiming a session, then prompt a fresh sign-in.
+    handleSignOut();
+    setShowAuth(true);
+  };
+
   return (
     <div className="app">
       <Header
@@ -65,6 +72,7 @@ function App() {
           token={auth ? auth.token : null}
           username={auth ? auth.username : null}
           onRequireAuth={() => setShowAuth(true)}
+          onAuthExpired={handleAuthExpired}
         />
       </main>
       {showAuth && (

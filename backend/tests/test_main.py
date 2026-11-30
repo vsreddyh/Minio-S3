@@ -1793,10 +1793,13 @@ def test_index_retry_on_register(healthy_state, capsys):
     main.app.state.db = FakeDB([])
     main.app.state.db.users = NoIndexCollection([])
 
-    out = main.register_user(
-        main.RegisterIn(username="quinn", password="password123")
-    )
-    assert out.username == "quinn"
+    # Index can't be ensured: refuse with 503 rather than risk silent
+    # duplicates that would break the 409 contract.
+    with pytest.raises(HTTPException) as exc:
+        main.register_user(
+            main.RegisterIn(username="quinn", password="password123")
+        )
+    assert exc.value.status_code == 503
     assert "unique index" in capsys.readouterr().out
 
     # Once Mongo can create it, the flag sticks and later registers skip it.
@@ -1869,4 +1872,22 @@ def test_like_read_failure_is_503(healthy_state):
 
     with pytest.raises(HTTPException) as exc:
         main.unlike_image("a.png", _req())
+    assert exc.value.status_code == 503
+
+
+class BoomUpdateCollection(FakeCollection):
+    def update_one(self, filt, update):
+        raise RuntimeError("mongo timeout")
+
+
+def test_like_write_failure_is_503(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+    main.app.state.db.images = BoomUpdateCollection(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        main.like_image("a.png", _req())
     assert exc.value.status_code == 503

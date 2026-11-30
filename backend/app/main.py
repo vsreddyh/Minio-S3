@@ -1121,10 +1121,16 @@ def _apply_like_update(name: str, caller: str, like: bool) -> None:
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
     voters = _voter_ids(doc.get("liked_by"))
-    app.state.db.images.update_one(
-        {"name": name}, {"$set": {"likes": len(voters), "liked_by": voters}}
-    )
-    app.state.db.images.update_one(filt, update)
+    try:
+        app.state.db.images.update_one(
+            {"name": name}, {"$set": {"likes": len(voters), "liked_by": voters}}
+        )
+        app.state.db.images.update_one(filt, update)
+    except Exception as e:
+        # Reads work but writes don't (half-reachable Mongo): 503 like
+        # every other DB failure on this API, never 5xx.
+        print(f"like write failed for {name!r}: {e}")
+        raise HTTPException(status_code=503, detail="Database not available")
 
 
 def _like_status(name: str, caller: str) -> LikeResponse:
@@ -1208,7 +1214,10 @@ def register_user(body: RegisterIn):
             status_code=400, detail="Username is reserved, pick another one"
         )
     # Retry the unique index lazily: Mongo may have been down at boot.
-    auth.ensure_user_index(app.state.db)
+    # Without the constraint, concurrent same-username inserts could both
+    # succeed and break the 409 contract — refuse instead.
+    if not auth.ensure_user_index(app.state.db):
+        raise HTTPException(status_code=503, detail="Database not available")
     try:
         existing = app.state.db.users.find_one({"username": body.username})
     except Exception as e:

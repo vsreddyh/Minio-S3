@@ -4,7 +4,8 @@ import { API_BASE_URL } from '../config';
 import './MasonryGrid.css';
 
 // localStorage keys for the signed-in viewer (per-user liked sets + bearer
-// token; anonymous viewers use the :anon bucket until sign-in).
+// token). Anonymous viewers store nothing: the heart button sends
+// them to sign-in instead of toggling.
 export const TOKEN_KEY = 'minios3:token';
 export const USER_KEY = 'minios3:user';
 
@@ -57,7 +58,7 @@ const saveLiked = (username, liked) => {
 };
 
 const MasonryGrid = forwardRef((props, ref) => {
-  const { token, username, onRequireAuth } = props || {};
+  const { token, username, onRequireAuth, onAuthExpired } = props || {};
   const [images, setImages] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -190,9 +191,9 @@ const MasonryGrid = forwardRef((props, ref) => {
         }
       );
       if (res.status === 401) {
-        // Token expired or revoked: send the viewer back to sign-in and
-        // roll back below.
-        if (onRequireAuth) onRequireAuth();
+        // Token expired or revoked: clear it so the header stops showing
+        // a signed-in user, then prompt a fresh sign-in. Rollback below.
+        if (onAuthExpired) onAuthExpired();
         throw new Error('Signed out — please sign in again');
       }
       if (!res.ok) throw new Error(`Like API error: ${res.status}`);
