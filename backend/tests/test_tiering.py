@@ -706,3 +706,43 @@ def test_backfill_merge_survives_missing_s3(monkeypatch):
     assert stats["merged"] == 1
     assert stats["errors"] == 0
     assert [d["name"] for d in db.images.docs] == ["keep.png"]
+
+
+def test_backfill_merges_already_hashed_duplicates():
+    from app import sha256_backfill
+
+    digest = "abc123"
+    docs = [
+        {
+            "name": "keep.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": digest,
+            "likes": 1,
+            "liked_by": ["x"],
+            "views": 2,
+        },
+        {
+            "name": "dup.png",
+            "createdAt": "2026-01-02T00:00:00",
+            "original_sha256": digest,
+            "likes": 1,
+            "liked_by": ["y"],
+            "views": 3,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "keep.png", b"img")
+    minio.put_bytes("mb", "dup.png", b"img")
+    s3 = FakeS3Store()
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb")
+
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    assert [d["name"] for d in db.images.docs] == ["keep.png"]
+    keeper = db.images.docs[0]
+    assert keeper["likes"] == 2
+    assert keeper["liked_by"] == ["x", "y"]
+    assert keeper["views"] == 5
+    assert "dup.png" not in minio.buckets["mb"]

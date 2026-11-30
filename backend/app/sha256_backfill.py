@@ -98,6 +98,14 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
             continue
         stats["scanned"] += 1
         if d.get("original_sha256"):
+            # Already hashed — but a duplicate hash is still a duplicate:
+            # keep the first doc as keeper and converge the rest, so a
+            # later _ensure_upload_index stops failing on duplicate keys.
+            keeper = seen.get(d["original_sha256"])
+            if keeper is not None and keeper != name:
+                if _merge_into_keeper(db, keeper, d, minio_client, minio_bucket, s3_client, s3_bucket, stats):
+                    stats["merged"] += 1
+                continue
             seen.setdefault(d["original_sha256"], name)
             stats["already"] += 1
             continue
