@@ -1943,6 +1943,7 @@ def test_listing_prefers_minio_client_without_presign_client(healthy_state):
 
 def test_listing_drops_stale_internal_cached_url(healthy_state, monkeypatch):
     monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "cdn.example.com:9000")
+    monkeypatch.setattr(main, "MINIO_ENDPOINT", "minio:9000")
     main.app.state.db = FakeDB([_doc_minimal()])
     main.app.state.minio_client = FakeMinio()
     main.app.state.minio_presign_client = FakePresignClient()
@@ -1969,3 +1970,56 @@ def test_listing_keeps_fresh_public_cached_url(healthy_state, monkeypatch):
 
     docs = main.list_images()
     assert docs[0]["object_url"] == "https://cdn.example.com:9000/newbucket/a.png?fresh=1"
+
+
+def test_stale_check_only_judges_minio_hosts(monkeypatch):
+    monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "cdn.example.com:9000")
+    monkeypatch.setattr(main, "MINIO_ENDPOINT", "minio:9000")
+    assert main._is_stale_cached_url("http://minio:9000/b/o?x=1") is True
+    assert main._is_stale_cached_url("https://cdn.example.com:9000/b/o?x=1") is False
+    assert (
+        main._is_stale_cached_url(
+            "https://sb.s3.us-west-2.amazonaws.com/o?x=1"
+        )
+        is False
+    )
+    assert main._is_stale_cached_url("not a url") is False
+
+
+def test_stale_check_uses_public_default_when_unset(monkeypatch):
+    monkeypatch.delenv("MINIO_PUBLIC_ENDPOINT", raising=False)
+    monkeypatch.setattr(main, "MINIO_ENDPOINT", "minio:9000")
+    # Public default is localhost:9000, not the service endpoint.
+    assert main._is_stale_cached_url("http://minio:9000/b/o?x=1") is True
+    assert main._is_stale_cached_url("http://localhost:9000/b/o?x=1") is False
+
+
+def test_public_endpoint_strips_scheme(monkeypatch, capsys):
+    monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "https://cdn.example.com:9000")
+    assert main._public_endpoint() == "cdn.example.com:9000"
+    assert "WARNING" in capsys.readouterr().out
+
+
+def test_list_images_keeps_cached_s3_url(healthy_state, monkeypatch):
+    class CountingS3(FakeS3):
+        def __init__(self):
+            self.calls = 0
+
+        def generate_presigned_url(self, op, Params=None, ExpiresIn=None):
+            self.calls += 1
+            return super().generate_presigned_url(op, Params, ExpiresIn)
+
+    monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "cdn.example.com:9000")
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00", "tier": "hot"}]
+    )
+    main.app.state.minio_client = FakeMinio()
+    main.app.state.minio_presign_client = FakePresignClient()
+    s3 = CountingS3()
+    main.app.state.s3_client = s3
+    cached = "https://sb.s3.us-west-2.amazonaws.com/a.png?x=1"
+    main.app.state.redis = FakeRedisCache({"signedurl:a.png": cached})
+
+    docs = main.list_images()
+    assert docs[0]["object_url"] == cached
+    assert s3.calls == 0

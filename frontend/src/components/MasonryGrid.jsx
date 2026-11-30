@@ -303,7 +303,7 @@ const MasonryGrid = forwardRef((props, ref) => {
       {visibleImages.map((img, idx) => {
         const liked = likedSet.has(img.name);
         return (
-        <div key={img.name || idx} className="masonry-item masonry-view" data-name={img.name} onClick={() => setLightboxName(img.name)} role="button" tabIndex={0} aria-label={`Open preview of ${img.alt || img.name || `image-${idx}`}`} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setLightboxName(img.name); } }}>
+        <div key={img.name || idx} className="masonry-item masonry-view" data-name={img.name} onClick={() => setLightboxName(img.name)} role="button" tabIndex={0} aria-label={`Open preview of ${img.alt || img.name || `image-${idx}`}`} onKeyDown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setLightboxName(img.name); } }}>
           <picture>
             {img.variant_url && (
               <source srcSet={img.variant_url} type="image/webp" />

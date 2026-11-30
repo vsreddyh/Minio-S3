@@ -45,6 +45,46 @@ MINIO_BUCKET = os.getenv("MINIO_BUCKET", "newbucket")
 MINIO_PUBLIC_ENDPOINT = os.getenv("MINIO_PUBLIC_ENDPOINT", "localhost:9000")
 MINIO_PUBLIC_SECURE = os.getenv("MINIO_PUBLIC_SECURE", "false").lower() == "true"
 
+
+def _public_endpoint() -> str:
+    """Effective public endpoint (host:port, no scheme).
+
+    Operators copy-paste full URLs despite the docs; strip a scheme
+    instead of letting Minio() fail into the broken service endpoint.
+    """
+    raw = os.getenv("MINIO_PUBLIC_ENDPOINT", MINIO_PUBLIC_ENDPOINT) or ""
+    raw = raw.strip()
+    if "://" in raw:
+        print(
+            "WARNING: MINIO_PUBLIC_ENDPOINT should be host:port without a "
+            f"scheme; using {raw.split('://', 1)[1]!r} instead"
+        )
+        raw = raw.split("://", 1)[1].strip()
+    return raw or "localhost:9000"
+
+
+def _is_stale_cached_url(url: str) -> bool:
+    """True only for MinIO URLs signed for the outdated service host.
+
+    S3 presigned URLs (amazonaws hosts) are never judged here: this check
+    exists solely to retire cached URLs from before browser-reachable
+    signing (compose-internal minio:9000), not to revalidate S3.
+    """
+    from urllib.parse import urlparse
+
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    try:
+        service_host = (urlparse("//" + MINIO_ENDPOINT).hostname or "").lower()
+        public_host = (urlparse("//" + _public_endpoint()).hostname or "").lower()
+    except Exception:
+        return False
+    return bool(service_host) and host == service_host and service_host != public_host
+
 # AWS S3 Configuration (fallback)
 AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")
 AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
@@ -158,7 +198,7 @@ def startup_db_client():
     # is attempted.
     try:
         app.state.minio_presign_client = Minio(
-            MINIO_PUBLIC_ENDPOINT,
+            _public_endpoint(),
             access_key=MINIO_ACCESS_KEY,
             secret_key=MINIO_SECRET_KEY,
             secure=MINIO_PUBLIC_SECURE,
@@ -651,8 +691,6 @@ def list_images():
     def signed_url_for(obj_name: str, prefer_s3: bool, cache_suffix: str = ""):
         """Tier-aware presigned URL with Redis cache. Never raises: None on
         any failure (missing object, unreachable store, cache error)."""
-        from urllib.parse import urlparse
-
         r = getattr(app.state, "redis", None)
         minio_client = getattr(app.state, "minio_client", None)
         # Sign with the browser-reachable endpoint; the service client only
@@ -671,19 +709,13 @@ def list_images():
                 url = r.get(key)
             except Exception:
                 url = None
+        if url and _is_stale_cached_url(url):
+            # Retire URLs signed for the outdated service host (pre
+            # browser-reachable signing); S3 and current-host URLs pass
+            # through untouched.
+            url = None
         if url:
-            # Drop cached URLs signed for a different host (e.g. the old
-            # compose-internal endpoint from before MINIO_PUBLIC_ENDPOINT).
-            try:
-                public_host = urlparse(
-                    "//" + os.getenv("MINIO_PUBLIC_ENDPOINT", MINIO_ENDPOINT)
-                ).hostname
-                if urlparse(url).hostname != public_host:
-                    url = None
-                else:
-                    return url
-            except Exception:
-                return url
+            return url
         # compute signed URL (tier-aware order; fall back to the other store)
         try:
             object_exists_in_minio = False

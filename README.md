@@ -24,8 +24,10 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   store, then caches in Redis. `variant_url` carries the presigned WebP for
   `<picture>` sources (None when no variant). MinIO URLs are signed for the
   browser-reachable `MINIO_PUBLIC_ENDPOINT` (default `localhost:9000`;
-  point it at the tunnel host/domain in deployed setups), never the
-  compose-internal `minio:9000`. There is no pagination: every addressable
+  plain host:port, no scheme — `https` comes from `MINIO_PUBLIC_SECURE=true`;
+  point it at the tunnel host/domain in deployed setups), falling back to
+  the service endpoint only if the presign client fails to construct
+  (check logs). There is no pagination: every addressable
   document is returned (docs with an unusable `name` are skipped loudly by
   both the API and the worker; docs with a bad `createdAt` but a usable
   `name` are skipped by the API yet still scored by the worker, which falls
