@@ -1943,6 +1943,7 @@ def test_listing_prefers_minio_client_without_presign_client(healthy_state):
 
 def test_listing_drops_stale_internal_cached_url(healthy_state, monkeypatch):
     monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "cdn.example.com:9000")
+    monkeypatch.setenv("MINIO_PUBLIC_SECURE", "false")
     monkeypatch.setattr(main, "MINIO_ENDPOINT", "minio:9000")
     main.app.state.db = FakeDB([_doc_minimal()])
     main.app.state.minio_client = FakeMinio()
@@ -1974,9 +1975,10 @@ def test_listing_keeps_fresh_public_cached_url(healthy_state, monkeypatch):
 
 def test_stale_check_only_judges_minio_hosts(monkeypatch):
     monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "cdn.example.com:9000")
+    monkeypatch.setenv("MINIO_PUBLIC_SECURE", "false")
     monkeypatch.setattr(main, "MINIO_ENDPOINT", "minio:9000")
     assert main._is_stale_cached_url("http://minio:9000/b/o?x=1") is True
-    assert main._is_stale_cached_url("https://cdn.example.com:9000/b/o?x=1") is False
+    assert main._is_stale_cached_url("http://cdn.example.com:9000/b/o?x=1") is False
     assert (
         main._is_stale_cached_url(
             "https://sb.s3.us-west-2.amazonaws.com/o?x=1"
@@ -1986,18 +1988,48 @@ def test_stale_check_only_judges_minio_hosts(monkeypatch):
     assert main._is_stale_cached_url("not a url") is False
 
 
+def test_stale_check_catches_port_and_scheme_rotation(monkeypatch):
+    monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "cdn.example.com:9000")
+    monkeypatch.setenv("MINIO_PUBLIC_SECURE", "false")
+    monkeypatch.setattr(main, "MINIO_ENDPOINT", "minio:9000")
+    # Same host, different port: unreachable from browsers.
+    assert main._is_stale_cached_url("http://cdn.example.com:9001/b/o?x=1") is True
+    assert main._is_stale_cached_url("http://cdn.example.com:9000/b/o?x=1") is False
+    # https flip: mixed-content blocked on an https page, or unreachable.
+    monkeypatch.setenv("MINIO_PUBLIC_SECURE", "true")
+    assert main._is_stale_cached_url("http://cdn.example.com:9000/b/o?x=1") is True
+    assert main._is_stale_cached_url("https://cdn.example.com:9000/b/o?x=1") is False
+
+
 def test_stale_check_uses_public_default_when_unset(monkeypatch):
     monkeypatch.delenv("MINIO_PUBLIC_ENDPOINT", raising=False)
+    monkeypatch.setenv("MINIO_PUBLIC_SECURE", "false")
     monkeypatch.setattr(main, "MINIO_ENDPOINT", "minio:9000")
     # Public default is localhost:9000, not the service endpoint.
     assert main._is_stale_cached_url("http://minio:9000/b/o?x=1") is True
     assert main._is_stale_cached_url("http://localhost:9000/b/o?x=1") is False
 
 
-def test_public_endpoint_strips_scheme(monkeypatch, capsys):
+def test_public_endpoint_strips_scheme(monkeypatch):
     monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "https://cdn.example.com:9000")
     assert main._public_endpoint() == "cdn.example.com:9000"
-    assert "WARNING" in capsys.readouterr().out
+
+
+def test_public_secure_explicit_wins_over_scheme(monkeypatch):
+    monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "https://cdn.example.com:9000")
+    monkeypatch.setenv("MINIO_PUBLIC_SECURE", "false")
+    assert main._public_secure() is False
+    monkeypatch.setenv("MINIO_PUBLIC_SECURE", "true")
+    monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "http://cdn.example.com:9000")
+    assert main._public_secure() is True
+
+
+def test_public_secure_inferred_from_scheme(monkeypatch):
+    monkeypatch.delenv("MINIO_PUBLIC_SECURE", raising=False)
+    monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "https://cdn.example.com:9000")
+    assert main._public_secure() is True
+    monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "cdn.example.com:9000")
+    assert main._public_secure() is False
 
 
 def test_list_images_keeps_cached_s3_url(healthy_state, monkeypatch):
@@ -2035,6 +2067,7 @@ def test_stale_check_retires_rotated_public_host(monkeypatch):
 
 def test_listing_drops_rotated_public_cached_url(healthy_state, monkeypatch):
     monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "tunnel.example.com:9000")
+    monkeypatch.setenv("MINIO_PUBLIC_SECURE", "false")
     monkeypatch.setattr(main, "MINIO_ENDPOINT", "minio:9000")
     main.app.state.db = FakeDB([_doc_minimal()])
     main.app.state.minio_client = FakeMinio()

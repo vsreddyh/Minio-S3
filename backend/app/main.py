@@ -43,47 +43,75 @@ MINIO_BUCKET = os.getenv("MINIO_BUCKET", "newbucket")
 # can reach (default localhost:9000 for local dev; a tunnel host or domain
 # with MINIO_PUBLIC_SECURE=true in deployed setups).
 MINIO_PUBLIC_ENDPOINT = os.getenv("MINIO_PUBLIC_ENDPOINT", "localhost:9000")
-MINIO_PUBLIC_SECURE = os.getenv("MINIO_PUBLIC_SECURE", "false").lower() == "true"
+# NOTE: TLS is resolved per call by _public_secure() (explicit
+# MINIO_PUBLIC_SECURE wins, else inferred from an https:// endpoint),
+# so there is deliberately no import-time MINIO_PUBLIC_SECURE constant.
 
 
 def _public_endpoint() -> str:
-    """Effective public endpoint (host:port, no scheme).
-
-    Operators copy-paste full URLs despite the docs; strip a scheme
-    instead of letting Minio() fail into the broken service endpoint.
-    """
+    """Effective public endpoint (host:port, no scheme)."""
     raw = os.getenv("MINIO_PUBLIC_ENDPOINT", "localhost:9000") or ""
     raw = raw.strip()
     if "://" in raw:
-        print(
-            "WARNING: MINIO_PUBLIC_ENDPOINT should be host:port without a "
-            f"scheme; using {raw.split('://', 1)[1]!r} instead"
-        )
         raw = raw.split("://", 1)[1].strip()
     return raw or "localhost:9000"
 
 
-def _is_stale_cached_url(url: str) -> bool:
-    """True for MinIO URLs signed for an outdated host.
+def _public_scheme() -> str:
+    """Scheme hint from a full-URL MINIO_PUBLIC_ENDPOINT, else ''."""
+    raw = (os.getenv("MINIO_PUBLIC_ENDPOINT", "") or "").strip().lower()
+    if raw.startswith("https://"):
+        return "https"
+    if raw.startswith("http://"):
+        return "http"
+    return ""
 
-    Retires any MinIO-host URL whose host differs from the current public
-    endpoint (service host from before browser-reachable signing, or a
-    previous public host after the operator rotates it). S3 presigned
-    URLs (amazonaws hosts) are never judged here.
-    """
+
+def _public_secure() -> bool:
+    """TLS for presigned URLs: explicit MINIO_PUBLIC_SECURE wins, else
+    infer from an https:// endpoint (unset + plain host means http)."""
+    raw = os.getenv("MINIO_PUBLIC_SECURE")
+    if raw is not None:
+        return raw.strip().lower() == "true"
+    return _public_scheme() == "https"
+
+
+def _split_url(url: str):
+    """(scheme, host, port) with scheme/port defaults filled in."""
     from urllib.parse import urlparse
 
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "http").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _is_stale_cached_url(url: str) -> bool:
+    """True for MinIO URLs that no longer match the current public endpoint.
+
+    Compares scheme + host + port, so port-only rotations and http/https
+    flips re-sign instead of serving unreachable or mixed-content URLs.
+    S3 presigned URLs (amazonaws hosts) are never judged here.
+    """
     try:
-        host = (urlparse(url).hostname or "").lower()
+        scheme, host, port = _split_url(url)
     except Exception:
         return False
     if not host or _is_s3_host(host):
         return False
     try:
-        public_host = (urlparse("//" + _public_endpoint()).hostname or "").lower()
+        exp_scheme = "https" if _public_secure() else "http"
+        from urllib.parse import urlparse
+
+        exp = urlparse("//" + _public_endpoint())
+        exp_host = (exp.hostname or "").lower()
+        exp_port = exp.port or (443 if exp_scheme == "https" else 80)
     except Exception:
         return False
-    return bool(public_host) and host != public_host
+    if not exp_host:
+        return False
+    return (scheme, host, port) != (exp_scheme, exp_host, exp_port)
 
 
 def _is_s3_host(host: str) -> bool:
@@ -202,12 +230,23 @@ def startup_db_client():
     # presigning is offline HMAC, and the public hostname may not resolve
     # from inside the container. Region is pinned so no metadata lookup
     # is attempted.
+    raw_public = os.getenv("MINIO_PUBLIC_ENDPOINT", "") or ""
+    if "://" in raw_public:
+        print(
+            "WARNING: MINIO_PUBLIC_ENDPOINT should be host:port without a "
+            f"scheme; using {_public_endpoint()!r}"
+            + (
+                " with https (set MINIO_PUBLIC_SECURE=true explicitly)"
+                if _public_scheme() == "https"
+                else ""
+            )
+        )
     try:
         app.state.minio_presign_client = Minio(
             _public_endpoint(),
             access_key=MINIO_ACCESS_KEY,
             secret_key=MINIO_SECRET_KEY,
-            secure=MINIO_PUBLIC_SECURE,
+            secure=_public_secure(),
             region=os.getenv("MINIO_REGION", "us-east-1"),
         )
     except Exception as e:
