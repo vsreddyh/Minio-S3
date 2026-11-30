@@ -43,6 +43,9 @@ const MasonryGrid = forwardRef((props, ref) => {
   // beacon must never break the gallery.
   useEffect(() => {
     if (images.length === 0) return;
+    // Older/constrained browsers may lack IntersectionObserver: no beacon
+    // then, and the gallery must keep working regardless.
+    if (typeof IntersectionObserver === 'undefined') return;
     const seen = viewedRef.current;
     const sendView = (name) => {
       if (!name || seen.has(name)) return;

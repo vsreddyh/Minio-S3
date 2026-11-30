@@ -23,9 +23,12 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
 - `GET /images/file/{name}` streams the object bytes from MinIO only (404 when
   the object is missing).
 - `POST /images/{name}/view` records a real display (202, never 5xx): the
-  gallery fires it once per image per page-load via IntersectionObserver,
-  the backend increments `views`, stamps `last_viewed_at`, and ignores
-  repeat views from the same caller inside `VIEW_COOLDOWN_S` (default 5 min).
+  gallery fires it once per image per page-load via IntersectionObserver
+  (skipped where unsupported — the gallery never depends on it), the backend
+  increments `views`, stamps `last_viewed_at`, and ignores repeat views from
+  the same caller inside `VIEW_COOLDOWN_S` (default 5 min). The cooldown is
+  Redis-backed: while Redis is down a per-process fallback applies and the
+  effective window multiplies by worker count (same degraded mode as likes).
 - `POST /images/{name}/like` / `POST /images/{name}/unlike` record an
   idempotent like for the caller's IP (`liked_by` voter set + `likes` count in
   MongoDB, included in `GET /images`). No sign-in yet (see limitations), so

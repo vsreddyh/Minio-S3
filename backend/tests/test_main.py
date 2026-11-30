@@ -807,3 +807,72 @@ def test_ensure_views_fields_persists_backfill(healthy_state):
     assert by_name["legacy.png"]["last_viewed_at"] is None
     assert by_name["neg.png"]["views"] == 0
     assert by_name["neg.png"]["last_viewed_at"] is None
+
+
+def test_view_never_5xx_when_mongo_raises(healthy_state):
+    class BoomImages:
+        def find_one(self, *args, **kwargs):
+            raise RuntimeError("mongo timeout")
+
+        def update_one(self, *args, **kwargs):
+            raise RuntimeError("mongo timeout")
+
+    main.app.state.db = SimpleNamespace(images=BoomImages())
+
+    out = main.record_view("a.png", _req())
+    assert (out.name, out.views) == ("a.png", 0)
+
+
+def test_view_write_failure_still_202(healthy_state):
+    class WriteFailImages(FakeCollection):
+        def update_one(self, filt, update):
+            raise RuntimeError("mongo timeout")
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = WriteFailImages(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00", "views": 3}]
+    )
+
+    out = main.record_view("a.png", _req("1.1.1.1"))
+    assert (out.name, out.views) == ("a.png", 3)
+
+
+def test_view_reread_failure_reports_increment(healthy_state):
+    class FlakyImages:
+        def __init__(self):
+            self.stored = {"name": "a.png", "views": 0}
+            self.reads = 0
+
+        def find_one(self, *args, **kwargs):
+            self.reads += 1
+            if self.reads > 1:
+                raise RuntimeError("mongo timeout")
+            return dict(self.stored)
+
+        def update_one(self, filt, update):
+            self.stored["views"] += 1
+            return SimpleNamespace(matched_count=1, modified_count=1)
+
+    main.app.state.db = SimpleNamespace(images=FlakyImages())
+    main.app.state.redis = None
+
+    out = main.record_view("a.png", _req("1.1.1.1"))
+    assert (out.name, out.views) == ("a.png", 1)
+
+
+def test_list_images_skips_unusable_docs(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {"name": "good.png", "createdAt": "2026-01-01T00:00:00"},
+            {"createdAt": "2026-01-01T00:00:00"},
+            {"name": "nodate.png"},
+            {"name": "baddate.png", "createdAt": "junk"},
+            {"name": 123, "createdAt": "2026-01-01T00:00:00"},
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    docs = main.list_images()
+    assert [d["name"] for d in docs] == ["good.png"]
