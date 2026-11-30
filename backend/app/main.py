@@ -2,6 +2,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List
 from datetime import datetime, timedelta
+import asyncio
 import ipaddress
 import os
 import time
@@ -24,6 +25,7 @@ import redis
 
 from .schemas import Image, ImageOut, LikeResponse, ViewResponse
 from .tiering import _aws_region, _redis_url
+from . import variants
 
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://admin:password123@localhost:27017")
@@ -170,6 +172,48 @@ def startup_db_client():
     _ensure_likes_fields()
     _ensure_views_fields()
     _ensure_tiering_fields()
+    _ensure_variant_fields()
+
+
+def _ensure_variant_fields() -> None:
+    """Persisted defaults for docs predating variants (#13).
+
+    variant must be a non-empty string or None; byte counts must be
+    non-negative ints; bytes_saved must equal original - variant (or 0
+    without a variant). Best-effort; never breaks startup.
+    """
+    db = getattr(app.state, "db", None)
+    if db is None:
+        return
+    try:
+        docs = list(db.images.find({}, {"_id": 0}))
+    except Exception:
+        return
+    for d in docs:
+        variant = d.get("variant")
+        clean_variant = variant if isinstance(variant, str) and variant else None
+        clean = {"variant": clean_variant}
+        for field in ("variant_bytes", "original_bytes"):
+            value = d.get(field)
+            clean[field] = (
+                value
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                else 0
+            )
+        if clean_variant is None:
+            clean["bytes_saved"] = 0
+        else:
+            saved = d.get("bytes_saved")
+            clean["bytes_saved"] = (
+                saved
+                if isinstance(saved, int) and not isinstance(saved, bool) and saved >= 0
+                else max(clean["original_bytes"] - clean["variant_bytes"], 0)
+            )
+        if any(d.get(k) != v for k, v in clean.items()):
+            try:
+                db.images.update_one({"name": d["name"]}, {"$set": clean})
+            except Exception:
+                pass
 
 
 def _ensure_tiering_fields() -> None:
@@ -577,9 +621,85 @@ def list_images():
     def cache_key(name: str) -> str:
         return f"signedurl:{name}"
 
-    r = getattr(app.state, "redis", None)
-    minio_client = getattr(app.state, "minio_client", None)
-    s3_client = getattr(app.state, "s3_client", None)
+    def signed_url_for(obj_name: str, prefer_s3: bool, cache_suffix: str = ""):
+        """Tier-aware presigned URL with Redis cache. Never raises: None on
+        any failure (missing object, unreachable store, cache error)."""
+        r = getattr(app.state, "redis", None)
+        minio_client = getattr(app.state, "minio_client", None)
+        s3_client = getattr(app.state, "s3_client", None)
+        url = None
+        try:
+            key = cache_key(obj_name) + cache_suffix
+        except Exception:
+            return None
+        # try cache first
+        if r is not None:
+            try:
+                url = r.get(key)
+            except Exception:
+                url = None
+        if url:
+            return url
+        # compute signed URL (tier-aware order; fall back to the other store)
+        try:
+            object_exists_in_minio = False
+            if minio_client:
+                try:
+                    minio_client.stat_object(MINIO_BUCKET, obj_name)
+                    object_exists_in_minio = True
+                except Exception:
+                    # Missing object OR unreachable MinIO: either way MinIO
+                    # can't serve it, so fall through to the S3 check.
+                    object_exists_in_minio = False
+
+            object_exists_in_s3 = False
+            if s3_client:
+                try:
+                    s3_client.head_object(Bucket=AWS_S3_BUCKET, Key=obj_name)
+                    object_exists_in_s3 = True
+                except Exception:
+                    object_exists_in_s3 = False
+
+            if prefer_s3:
+                if s3_client and object_exists_in_s3:
+                    url = s3_client.generate_presigned_url(
+                        "get_object",
+                        Params={
+                            "Bucket": AWS_S3_BUCKET,
+                            "Key": f"{obj_name}",
+                        },
+                        ExpiresIn=3600,
+                    )
+                elif minio_client and object_exists_in_minio:
+                    url = minio_client.presigned_get_object(
+                        MINIO_BUCKET, obj_name, expires=timedelta(hours=1)
+                    )
+            else:
+                if minio_client and object_exists_in_minio:
+                    url = minio_client.presigned_get_object(
+                        MINIO_BUCKET, obj_name, expires=timedelta(hours=1)
+                    )
+                elif s3_client and object_exists_in_s3:
+                    url = s3_client.generate_presigned_url(
+                        "get_object",
+                        Params={
+                            "Bucket": AWS_S3_BUCKET,
+                            "Key": f"{obj_name}",
+                        },
+                        ExpiresIn=3600,
+                    )
+                else:
+                    url = None
+        except Exception as e:
+            print(f"Error generating signed URL: {e}")
+            url = None
+        # cache the result with TTL slightly less than signed URL expiry (e.g., 55 minutes)
+        if r is not None and url:
+            try:
+                r.setex(key, 55 * 60, url)
+            except Exception:
+                pass
+        return url
 
     kept = []
     for d in docs:
@@ -620,87 +740,33 @@ def list_images():
             and score >= 0
             else 0.0
         )
+        variant = d.get("variant")
+        if not isinstance(variant, str) or not variant:
+            variant = None
+        d["variant"] = variant
+        for field in ("variant_bytes", "original_bytes"):
+            value = d.get(field)
+            d[field] = (
+                value
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                else 0
+            )
+        # A saving without a variant is a false dashboard number: the
+        # startup heal persists 0, and the listing must show the same.
+        saved = d.get("bytes_saved")
+        d["bytes_saved"] = 0 if variant is None else (
+            saved
+            if isinstance(saved, int) and not isinstance(saved, bool) and saved >= 0
+            else max(d["original_bytes"] - d["variant_bytes"], 0)
+        )
         # Tier-aware resolution: hot images are S3-first (MinIO fallback);
-        # everything else stays MinIO-first (S3 fallback).
+        # everything else stays MinIO-first (S3 fallback). The variant
+        # follows the same preference; its URL feeds <picture> sources.
         prefer_s3 = d["tier"] == "hot"
-        url = None
-        try:
-            key = cache_key(name)
-        except Exception:
-            print(f"skipping image doc with unusable name: {name!r}")
-            continue
-        # try cache first
-        if r is not None:
-            try:
-                url = r.get(key)
-            except Exception:
-                url = None
-        if url:
-            d["object_url"] = url
-            kept.append(d)
-            continue
-
-        # compute signed URL (tier-aware order; fall back to the other store)
-        try:
-            object_exists_in_minio = False
-            if minio_client:
-                try:
-                    minio_client.stat_object(MINIO_BUCKET, name)
-                    object_exists_in_minio = True
-                except Exception:
-                    # Missing object OR unreachable MinIO: either way MinIO
-                    # can't serve it, so fall through to the S3 check.
-                    object_exists_in_minio = False
-
-            object_exists_in_s3 = False
-            if s3_client:
-                try:
-                    s3_client.head_object(Bucket=AWS_S3_BUCKET, Key=name)
-                    object_exists_in_s3 = True
-                except Exception:
-                    object_exists_in_s3 = False
-
-            if prefer_s3:
-                if s3_client and object_exists_in_s3:
-                    url = s3_client.generate_presigned_url(
-                        "get_object",
-                        Params={
-                            "Bucket": AWS_S3_BUCKET,
-                            "Key": f"{name}",
-                        },
-                        ExpiresIn=3600,
-                    )
-                elif minio_client and object_exists_in_minio:
-                    url = minio_client.presigned_get_object(
-                        MINIO_BUCKET, name, expires=timedelta(hours=1)
-                    )
-            else:
-                if minio_client and object_exists_in_minio:
-                    url = minio_client.presigned_get_object(
-                        MINIO_BUCKET, name, expires=timedelta(hours=1)
-                    )
-                elif s3_client and object_exists_in_s3:
-                    url = s3_client.generate_presigned_url(
-                        "get_object",
-                        Params={
-                            "Bucket": AWS_S3_BUCKET,
-                            "Key": f"{name}",
-                        },
-                        ExpiresIn=3600,
-                    )
-                else:
-                    url = None
-        except Exception as e:
-            print(f"Error generating signed URL: {e}")
-            url = None
-
-        d["object_url"] = url
-        # cache the result with TTL slightly less than signed URL expiry (e.g., 55 minutes)
-        if r is not None and url:
-            try:
-                r.setex(key, 55 * 60, url)
-            except Exception:
-                pass
+        d["object_url"] = signed_url_for(name, prefer_s3)
+        d["variant_url"] = (
+            signed_url_for(variant, prefer_s3, ":webp") if variant else None
+        )
         kept.append(d)
 
     print(kept)
@@ -708,17 +774,23 @@ def list_images():
 
 
 @app.get("/images/file/{name}")
-def get_image_file(name: str):
+def get_image_file(name: str, request: Request = None, format: str = "auto"):
     """Return the image bytes by object name: MinIO first, S3 fallback.
 
-    The S3 fallback serves tier-`s3` survivors whose MinIO copy is gone.
-    404 only when every checked store provably lacks the object (an
-    unconfigured S3 counts as lacking it — nothing of ours could be
-    there). 503 when a needed store can't be verified (never connected
-    or errored opaquely). 500 when a MinIO mid-request failure can't be
-    compensated by S3; 503 when a needed store can't be verified or no
-    storage backend is available at all.
+    Variant negotiation: with the default `format=auto`, a stored WebP
+    variant is served when the client advertises `image/webp` in Accept
+    (browsers do for `<img>`); `format=original` forces the uploaded bytes
+    (full-res / download). Verdicts derive from the original only — a
+    variant probe can trigger fallback, never the final status. 404 only
+    when every checked store provably lacks the original (an unconfigured
+    S3 counts as lacking it — nothing of ours could be there). 503 when a needed store can't be verified
+    (never connected or errored opaquely). 500 when a MinIO mid-request
+    failure can't be compensated by S3; 503 when no storage backend is
+    available at all.
     """
+    if format not in ("auto", "original"):
+        raise HTTPException(status_code=400, detail="format must be auto or original")
+
     minio_client = getattr(app.state, "minio_client", None)
     s3_client = getattr(app.state, "s3_client", None)
     if minio_client is None and s3_client is None:
@@ -728,74 +800,106 @@ def get_image_file(name: str):
     s3_configured = bool(
         os.getenv("AWS_ACCESS_KEY_ID") and os.getenv("AWS_SECRET_ACCESS_KEY")
     )
-    minio_missing = False
-    s3_missing = False
-    minio_unknown = minio_client is None
-    s3_unknown = s3_client is None and s3_configured
+    # Provenance is tracked for the ORIGINAL only: the variant is an
+    # optimization, so its probe state must never decide the original's
+    # 404/500/503 — it only gates fallback to the next target.
+    orig_minio_missing = False
+    orig_s3_missing = False
+    orig_minio_unknown = minio_client is None
+    orig_s3_unknown = s3_client is None and s3_configured
     minio_error = None
-    if minio_client is not None:
+    serve_name = name
+    if format == "auto":
         try:
-            stat = minio_client.stat_object(MINIO_BUCKET, name)
-            obj = minio_client.get_object(MINIO_BUCKET, name)
-
-            def minio_stream():
-                try:
-                    for chunk in obj.stream(32 * 1024):
-                        yield chunk
-                finally:
-                    obj.close()
-                    obj.release_conn()
-
-            media_type = getattr(stat, "content_type", None) or "application/octet-stream"
-            headers = {"Content-Disposition": f'inline; filename="{name}"'}
-            return StreamingResponse(minio_stream(), media_type=media_type, headers=headers)
-        except S3Error as e:
-            if _s3_error_code(e) in _MISSING_S3_CODES:
-                minio_missing = True
-            else:
-                # MinIO-side failure (denied, broken bucket, ...): S3 may
-                # still serve, but MinIO state is now unknown, not missing.
-                print(f"MinIO file read failed for {name!r}: {e}")
-                minio_unknown = True
-                minio_error = e
-        except Exception as e:
-            print(f"MinIO file read failed for {name!r}: {e}")
-            minio_unknown = True
-            minio_error = e
-
-    if s3_client is not None:
+            db = getattr(app.state, "db", None)
+            doc = db.images.find_one({"name": name}, {"_id": 0}) if db is not None else None
+        except Exception:
+            doc = None
+        stored_variant = doc.get("variant") if isinstance(doc, dict) else None
         try:
-            obj = s3_client.get_object(Bucket=AWS_S3_BUCKET, Key=name)
-            body = obj["Body"]
+            accept = (request.headers.get("accept", "") if request else "") or ""
+        except Exception:
+            accept = ""
+        if stored_variant and "image/webp" in accept.lower():
+            serve_name = stored_variant
+    for target in dict.fromkeys([serve_name, name]):
+        # A missing variant falls back to the original: the variant is an
+        # optimization, so its absence must never 404 a present original.
+        # Only the original's probe updates the verdict flags.
+        track = target == name
+        if minio_client is not None:
+            try:
+                stat = minio_client.stat_object(MINIO_BUCKET, target)
+                obj = minio_client.get_object(MINIO_BUCKET, target)
 
-            def s3_stream():
-                try:
-                    for chunk in body.iter_chunks(chunk_size=32 * 1024):
-                        yield chunk
-                finally:
+                def minio_stream():
                     try:
-                        body.close()
-                    except Exception:
-                        pass
+                        for chunk in obj.stream(32 * 1024):
+                            yield chunk
+                    finally:
+                        obj.close()
+                        obj.release_conn()
 
-            media_type = obj.get("ContentType") or "application/octet-stream"
-            headers = {"Content-Disposition": f'inline; filename="{name}"'}
-            return StreamingResponse(s3_stream(), media_type=media_type, headers=headers)
-        except HTTPException:
-            raise
-        except Exception as e:
-            if _is_s3_not_found(e):
-                s3_missing = True
-            else:
-                print(f"S3 file read failed for {name!r}: {e}")
-                s3_unknown = True
+                media_type = getattr(stat, "content_type", None) or "application/octet-stream"
+                headers = {"Content-Disposition": f'inline; filename="{name}"'}
+                if format == "auto":
+                    # Same URL varies by Accept: tell shared caches apart.
+                    headers["Vary"] = "Accept"
+                return StreamingResponse(minio_stream(), media_type=media_type, headers=headers)
+            except S3Error as e:
+                if _s3_error_code(e) in _MISSING_S3_CODES:
+                    if track:
+                        orig_minio_missing = True
+                else:
+                    # MinIO-side failure (denied, broken bucket, ...): S3 may
+                    # still serve, but MinIO state is now unknown, not missing.
+                    print(f"MinIO file read failed for {target!r}: {e}")
+                    if track:
+                        orig_minio_unknown = True
+                        minio_error = e
+            except Exception as e:
+                print(f"MinIO file read failed for {target!r}: {e}")
+                if track:
+                    orig_minio_unknown = True
+                    minio_error = minio_error or e
 
-    s3_absent = s3_missing or (s3_client is None and not s3_configured)
-    if minio_missing and s3_absent:
+        if s3_client is not None:
+            try:
+                obj = s3_client.get_object(Bucket=AWS_S3_BUCKET, Key=target)
+                body = obj["Body"]
+
+                def s3_stream():
+                    try:
+                        for chunk in body.iter_chunks(chunk_size=32 * 1024):
+                            yield chunk
+                    finally:
+                        try:
+                            body.close()
+                        except Exception:
+                            pass
+
+                media_type = obj.get("ContentType") or "application/octet-stream"
+                headers = {"Content-Disposition": f'inline; filename="{name}"'}
+                if format == "auto":
+                    headers["Vary"] = "Accept"
+                return StreamingResponse(s3_stream(), media_type=media_type, headers=headers)
+            except HTTPException:
+                raise
+            except Exception as e:
+                if _is_s3_not_found(e):
+                    if track:
+                        orig_s3_missing = True
+                else:
+                    print(f"S3 file read failed for {target!r}: {e}")
+                    if track:
+                        orig_s3_unknown = True
+
+    s3_absent = orig_s3_missing or (s3_client is None and not s3_configured)
+    if orig_minio_missing and s3_absent:
         raise HTTPException(status_code=404, detail="Image not found")
     if minio_error is not None:
         raise HTTPException(status_code=500, detail=f"MinIO error: {minio_error}")
-    if minio_unknown or s3_unknown:
+    if orig_minio_unknown or orig_s3_unknown:
         raise HTTPException(status_code=503, detail="Storage not available")
     raise HTTPException(status_code=404, detail="Image not found")
 
@@ -878,6 +982,28 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
             content={"detail": f"MinIO upload failed: {e}"},
         )
 
+    # Transcode alongside the original (never fails the upload: junk in,
+    # no variant out). Runs in a thread so Pillow (method=6, slowest/best)
+    # doesn't block the event loop for other requests. The variant rides
+    # the same tiering flow to S3 and is served to browsers advertising
+    # image/webp.
+    variant = await asyncio.to_thread(variants.make_webp_variant, body)
+    variant_info = variants.select_variant(obj_name, body, variant)
+    if variant_info["variant"]:
+        try:
+            minio_client.put_object(
+                MINIO_BUCKET,
+                variant_info["variant"],
+                data=io.BytesIO(variant),
+                length=len(variant),
+                content_type="image/webp",
+            )
+        except Exception as e:
+            # Original is already stored: degrade to no-variant rather
+            # than 500ing the upload with an orphaned object.
+            print(f"WARNING: variant upload failed for {obj_name!r}: {e}")
+            variant_info = variants.select_variant(obj_name, body, None)
+
     created_dt = datetime.utcnow()
 
     # persist metadata in MongoDB and return result
@@ -890,6 +1016,10 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
         "last_viewed_at": None,
         "tier": "cold",
         "score": 0.0,
+        "variant": variant_info["variant"],
+        "variant_bytes": variant_info["variant_bytes"],
+        "original_bytes": variant_info["original_bytes"],
+        "bytes_saved": variant_info["bytes_saved"],
     }
     app.state.db.images.insert_one(doc)
     return {"name": obj_name, "createdAt": created_dt.isoformat()}

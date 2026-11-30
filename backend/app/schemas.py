@@ -12,6 +12,12 @@ class Image(BaseModel):
     last_viewed_at: Optional[datetime] = None
     tier: str = "cold"
     score: float = 0.0
+    # WebP variant alongside the original (None when transcoding was
+    # impossible or pointless); bytes_saved feeds the cost dashboard.
+    variant: Optional[str] = None
+    variant_bytes: int = 0
+    original_bytes: int = 0
+    bytes_saved: int = 0
 
 
 class ImageOut(BaseModel):
@@ -19,6 +25,8 @@ class ImageOut(BaseModel):
     # stores (missing, unreachable, or unconfigured); a single unresolvable
     # object should not fail the whole listing.
     object_url: Optional[str] = None
+    # Presigned WebP variant for <picture> sources; None when no variant.
+    variant_url: Optional[str] = None
     name: str
     createdAt: datetime
     likes: int = 0
@@ -28,6 +36,10 @@ class ImageOut(BaseModel):
     # S3-first; s3 = S3 copy kept below the hot threshold; cold = MinIO.
     tier: str = "cold"
     score: float = 0.0
+    variant: Optional[str] = None
+    variant_bytes: int = 0
+    original_bytes: int = 0
+    bytes_saved: int = 0
 
 
 class LikeResponse(BaseModel):

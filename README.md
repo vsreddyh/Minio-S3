@@ -16,10 +16,13 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
 
 - `POST /images/upload` stores bytes in MinIO (uuid-hex object names) + metadata
   in MongoDB (`backend/app/main.py`). The MinIO bucket is created automatically
-  on the first upload.
+  on the first upload. Photographic uploads also yield a WebP variant
+  (`<stem>.webp`, `WEBP_QUALITY`, default 80) stored alongside the original
+  when it is smaller; `variant` + `bytes_saved` are tracked per doc.
 - `GET /images` resolves each image to a presigned URL: Redis → tier-aware
   store (`hot` images S3 first, otherwise MinIO first, 1h URLs) → fallback
-  store, then caches in Redis. There is no pagination: every addressable
+  store, then caches in Redis. `variant_url` carries the presigned WebP for
+  `<picture>` sources (None when no variant). There is no pagination: every addressable
   document is returned (docs with an unusable `name` are skipped loudly by
   both the API and the worker; docs with a bad `createdAt` but a usable
   `name` are skipped by the API yet still scored by the worker, which falls
@@ -28,7 +31,10 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   unconfigured — and that does not fail the rest of the listing. (A cached
   URL from before an outage may still be served; nulls are never cached.)
 - `GET /images/file/{name}` streams the object bytes — MinIO first, S3
-  fallback. 404 when the object is provably in neither store; 500 when a
+  fallback. With the default `format=auto`, a stored WebP variant is served
+  when the client advertises `image/webp` in Accept (browsers do for
+  `<img>`); `format=original` forces the uploaded bytes (full-res /
+  download). 404 when the object is provably in neither store; 500 when a
   MinIO outage can't be compensated by S3; 503 when a needed store can't
   be verified or no storage backend is available at all.
 - `POST /images/{name}/view` records a real display (202 for known images —
@@ -51,9 +57,11 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   and the effective limit multiplies by worker count (degraded mode only).
 - Gallery (`frontend/src/components/MasonryGrid.jsx`): heart button on each
   card with live count — optimistic increment, rollback on API error, liked
-  state in `localStorage` per viewer (until sign-in, #14). Sort toggle:
-  Recent (newest first) vs Top (likes desc, views break ties — a UI
-  ordering, not the worker's decayed tiering score). All calls use
+  state in `localStorage` per viewer (until sign-in, #14). Cards render a
+  `<picture>` element with the WebP `variant_url` source and original-format
+  `<img>` fallback.
+  Sort toggle: Recent (newest first) vs Top (likes desc, views break ties —
+  a UI ordering, not the worker's decayed tiering score). All calls use
   the build-time `VITE_API_BASE_URL`, so tunnel URLs work unmodified.
 - `GET /health` pings all four backing services. Overall status is `degraded`
   (HTTP 503) whenever any service reports `error`; when every service is

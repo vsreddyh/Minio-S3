@@ -26,12 +26,20 @@ def frozen_now(monkeypatch):
 
 
 class FakeMinioObj:
-    def __init__(self, data):
+    """Mirrors prod: a bare HTTP-ish body with getheader(), and NO
+    .content_type attribute (only stat_object carries the type)."""
+
+    def __init__(self, data, content_type="image/png"):
         self._data = data
-        self.content_type = "image/png"
+        self._content_type = content_type
 
     def read(self):
         return self._data
+
+    def getheader(self, name):
+        if name.lower() == "content-type":
+            return self._content_type
+        return None
 
     def close(self):
         pass
@@ -43,27 +51,39 @@ class FakeMinioObj:
 class FakeMinioStore:
     def __init__(self):
         self.buckets = {}
+        self.content_types = {}
 
     def _b(self, bucket):
         return self.buckets.setdefault(bucket, {})
 
-    def put_bytes(self, bucket, name, data=b"img"):
+    def put_bytes(self, bucket, name, data=b"img", content_type=None):
         self._b(bucket)[name] = data
+        self.content_types[(bucket, name)] = (
+            content_type
+            if content_type is not None
+            else ("image/webp" if name.endswith(".webp") else "image/png")
+        )
 
     def stat_object(self, bucket, name):
         if name not in self._b(bucket):
             raise S3Error("NoSuchKey", "missing", "", "", "", None)
-        return SimpleNamespace(content_type="image/png")
+        return SimpleNamespace(
+            content_type=self.content_types.get((bucket, name), "image/png")
+        )
 
     def get_object(self, bucket, name):
         if name not in self._b(bucket):
             raise S3Error("NoSuchKey", "missing", "", "", "", None)
-        return FakeMinioObj(self._b(bucket)[name])
+        return FakeMinioObj(
+            self._b(bucket)[name],
+            self.content_types.get((bucket, name), "image/png"),
+        )
 
 
 class FakeS3Store:
     def __init__(self):
         self.buckets = {}
+        self.content_types = {}
 
     def put_bytes(self, bucket, name, data=b"img"):
         self.buckets.setdefault(bucket, {})[name] = data
@@ -75,6 +95,7 @@ class FakeS3Store:
 
     def put_object(self, Bucket, Key, Body, ContentType=None):
         self.buckets.setdefault(Bucket, {})[Key] = Body
+        self.content_types[(Bucket, Key)] = ContentType
         return {}
 
     def delete_object(self, Bucket, Key):
@@ -425,3 +446,108 @@ def test_is_missing_storage_error_shapes():
     )
     assert not tiering._is_missing_storage_error(RuntimeError("timeout"))
     assert not tiering._is_missing_storage_error(FakeS3Error("AccessDenied"))
+
+
+def test_promote_copies_variant_too():
+    docs = [
+        {
+            "name": "hot.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 5,
+            "liked_by": ["a"],
+            "views": 4,
+            "last_viewed_at": datetime(2026, 1, 10),
+        }
+    ]
+    db, minio, s3, redis, stats = _run(
+        docs, minio_names=("hot.png", "hot.webp")
+    )
+
+    assert s3.buckets["sb"]["hot.png"] == b"img"
+    assert s3.buckets["sb"]["hot.webp"] == b"img"
+    assert s3.content_types[("sb", "hot.png")] == "image/png"
+    assert s3.content_types[("sb", "hot.webp")] == "image/webp"
+    assert db.images.docs[0]["tier"] == "hot"
+    assert stats["promoted"] == 1
+    assert "signedurl:hot.png" in redis.deleted
+    assert "signedurl:hot.webp:webp" in redis.deleted
+
+
+def test_demote_deletes_variant_too():
+    docs = [
+        {
+            "name": "cold.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 0,
+            "liked_by": [],
+            "views": 0,
+            "tier": "hot",
+        }
+    ]
+    db, minio, s3, redis, stats = _run(
+        docs,
+        minio_names=("cold.png", "cold.webp"),
+        s3_names=("cold.png", "cold.webp"),
+    )
+
+    assert s3.buckets.get("sb", {}) == {}
+    assert "cold.png" in minio.buckets["mb"]  # source of truth kept
+    assert "cold.webp" in minio.buckets["mb"]  # variant kept locally too
+    assert db.images.docs[0]["tier"] == "cold"
+    assert stats["demoted"] == 1
+    assert "signedurl:cold.webp:webp" in redis.deleted
+
+
+def test_variant_name_helper():
+    from app.variants import variant_name
+
+    assert variant_name("abc123.png") == "abc123.webp"
+    assert variant_name("noext") == "noext.webp"
+
+
+def test_stranded_variant_retried_without_repromote():
+    docs = [
+        {
+            "name": "hot.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 9,
+            "liked_by": ["a", "b", "c"],
+            "variant": "hot.webp",
+            "tier": "hot",
+        }
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "hot.png", b"orig")
+    minio.put_bytes("mb", "hot.webp", b"variant")
+    s3 = FakeS3Store()
+    s3.put_bytes("sb", "hot.png", b"orig")
+    redis = FakeRedisStore()
+    stats = tiering.run_once(db, minio, s3, redis, cfg(), "mb", "sb")
+
+    assert s3.buckets["sb"]["hot.webp"] == b"variant"
+    assert db.images.docs[0]["tier"] == "hot"
+    assert stats["promoted"] == 0  # original already there; variant retried
+    assert stats["errors"] == 0
+    assert "signedurl:hot.webp:webp" in redis.deleted
+
+
+def test_hot_with_s3_down_skips_placement():
+    docs = [
+        {
+            "name": "hot.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 9,
+            "tier": "s3",
+        }
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "hot.png", b"orig")
+    stats = tiering.run_once(db, minio, None, FakeRedisStore(), cfg(), "mb", "sb")
+
+    # Unreachable S3 is unknown, not absent: keep tier, store score.
+    assert stats["skipped"] == 1
+    assert stats["errors"] == 0
+    assert db.images.docs[0]["tier"] == "s3"
+    assert db.images.docs[0]["score"] == 27.0

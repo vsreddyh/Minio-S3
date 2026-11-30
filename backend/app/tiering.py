@@ -30,6 +30,8 @@ tier serving preference changes, since the preferred store moved.
 import os
 from datetime import datetime, timezone
 
+from .variants import variant_name
+
 # Tunables (also documented in .env.example, forwarded in docker-compose.yml).
 TIER_W_LIKES = "TIER_W_LIKES"
 TIER_W_VIEWS = "TIER_W_VIEWS"
@@ -161,7 +163,21 @@ def _check_s3(s3_client, bucket: str, name: str):
         return False if _is_missing_storage_error(e) else None
 
 
-def _copy_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name: str) -> None:
+def _doc_variant(doc: dict) -> str | None:
+    variant = doc.get("variant")
+    return variant if isinstance(variant, str) and variant else None
+
+
+def _copy_one_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name: str) -> None:
+    # Content-Type comes from stat_object: real get_object returns a raw
+    # HTTP response with no .content_type attribute (only getheader), so
+    # reading the type off the object would silently drop it and S3 would
+    # serve binary/octet-stream.
+    try:
+        stat = minio_client.stat_object(minio_bucket, name)
+        content_type = getattr(stat, "content_type", None)
+    except Exception:
+        content_type = None
     obj = minio_client.get_object(minio_bucket, name)
     try:
         data = obj.read()
@@ -171,13 +187,26 @@ def _copy_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name: str) -> 
             obj.release_conn()
         except Exception:
             pass
-    content_type = getattr(obj, "content_type", None) or getattr(
-        obj, "content-type", None
-    )
+    if not content_type:
+        getheader = getattr(obj, "getheader", None)
+        if callable(getheader):
+            try:
+                content_type = getheader("Content-Type")
+            except Exception:
+                content_type = None
     kwargs = {"Bucket": s3_bucket, "Key": name, "Body": data}
     if content_type:
         kwargs["ContentType"] = content_type
     s3_client.put_object(**kwargs)
+
+
+def _delete_from_s3(s3_client, s3_bucket, name: str) -> None:
+    s3_client.delete_object(Bucket=s3_bucket, Key=name)
+    variant = variant_name(name)
+    try:
+        s3_client.delete_object(Bucket=s3_bucket, Key=variant)
+    except Exception as e:
+        print(f"WARNING: variant delete failed for {variant!r}: {e}")
 
 
 def _invalidate(redis_client, name: str) -> None:
@@ -185,6 +214,9 @@ def _invalidate(redis_client, name: str) -> None:
         return
     try:
         redis_client.delete(f"signedurl:{name}")
+        # Variant URLs are cached under a derived key; dropping a
+        # non-existent key is a no-op.
+        redis_client.delete(f"signedurl:{variant_name(name)}:webp")
     except Exception as e:
         print(f"WARNING: redis invalidate failed for {name!r}: {e}")
 
@@ -265,14 +297,28 @@ def run_once(db, minio_client, s3_client, redis_client, cfg: dict,
                 score, has_s3, cfg[TIER_PROMOTE], cfg[TIER_DEMOTE]
             )
             moved = False
-            if tier == "hot" and not has_s3:
-                # s3_client is necessarily present here: a None client
-                # yields has_s3 None, which skips above.
-                _copy_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name)
-                stats["promoted"] += 1
-                moved = True
+            if tier == "hot":
+                if s3_client is None:
+                    # Measurably absent S3 (no creds / unreachable at
+                    # startup): keep tier, retry copy once S3 returns.
+                    print(f"WARNING: {name!r} scores hot but S3 is unavailable")
+                    stats["errors"] += 1
+                    _store(db, name, score, None, prev_tier)
+                    continue
+                if not has_s3:
+                    _copy_one_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name)
+                    moved = True
+                    stats["promoted"] += 1
+                # Variant rides along: doc metadata if present, else the
+                # derived sibling name. A past blip may have copied the
+                # original without its variant — retry independently.
+                variant = _doc_variant(d) or variant_name(name)
+                if _check_minio(minio_client, minio_bucket, variant) is True:
+                    if _check_s3(s3_client, s3_bucket, variant) is False:
+                        _copy_one_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, variant)
+                        moved = True
             elif tier == "cold" and has_s3:
-                s3_client.delete_object(Bucket=s3_bucket, Key=name)
+                _delete_from_s3(s3_client, s3_bucket, name)
                 stats["demoted"] += 1
                 moved = True
             _store(db, name, score, tier)
