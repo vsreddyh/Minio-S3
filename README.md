@@ -22,6 +22,10 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   that does not fail the rest of the listing.
 - `GET /images/file/{name}` streams the object bytes from MinIO only (404 when
   the object is missing).
+- `POST /images/{name}/view` records a real display (202, never 5xx): the
+  gallery fires it once per image per page-load via IntersectionObserver,
+  the backend increments `views`, stamps `last_viewed_at`, and ignores
+  repeat views from the same caller inside `VIEW_COOLDOWN_S` (default 5 min).
 - `POST /images/{name}/like` / `POST /images/{name}/unlike` record an
   idempotent like for the caller's IP (`liked_by` voter set + `likes` count in
   MongoDB, included in `GET /images`). No sign-in yet (see limitations), so

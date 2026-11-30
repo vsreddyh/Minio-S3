@@ -22,7 +22,7 @@ import boto3
 from botocore.exceptions import ClientError
 import redis
 
-from .schemas import Image, ImageOut, LikeResponse
+from .schemas import Image, ImageOut, LikeResponse, ViewResponse
 
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://admin:password123@localhost:27017")
@@ -64,6 +64,12 @@ LIKE_RATE_LIMIT = _int_env("LIKE_RATE_LIMIT", 30)
 LIKE_RATE_WINDOW_S = _int_env("LIKE_RATE_WINDOW_S", 60)
 # In-memory fallback when Redis is unavailable (per-process only).
 _like_rate_buckets: dict = {}
+
+# View-beacon cooldown: repeat views from the same caller for the same
+# image inside the window don't increment (refresh-spam guard).
+VIEW_COOLDOWN_S = _int_env("VIEW_COOLDOWN_S", 300)
+# In-memory fallback when Redis is unavailable: (name, caller) -> timestamp.
+_view_cooldown: dict = {}
 
 # CIDRs of reverse proxies whose X-Forwarded-For may be trusted (comma
 # separated, e.g. "10.0.0.0/8, 172.16.0.0/12"). Empty by default: XFF is
@@ -161,6 +167,42 @@ def startup_db_client():
         app.state.redis = None
 
     _ensure_likes_fields()
+    _ensure_views_fields()
+
+
+def _ensure_views_fields() -> None:
+    """Persisted reconcile for docs predating (or corrupted since) views.
+
+    Rewrites docs whose `views` is missing, wrong-typed, or negative, and
+    drops non-datetime `last_viewed_at`, so stored docs match the API and
+    direct-Mongo consumers (#11). Best-effort; never breaks startup.
+    """
+    db = getattr(app.state, "db", None)
+    if db is None:
+        return
+    try:
+        docs = list(db.images.find({}, {"_id": 0}))
+    except Exception:
+        return
+    for d in docs:
+        views = d.get("views")
+        last_viewed = d.get("last_viewed_at")
+        clean_views = (
+            views
+            if isinstance(views, int) and not isinstance(views, bool) and views >= 0
+            else 0
+        )
+        clean_viewed = last_viewed if last_viewed is None or isinstance(
+            last_viewed, datetime
+        ) else None
+        if views != clean_views or last_viewed != clean_viewed:
+            try:
+                db.images.update_one(
+                    {"name": d["name"]},
+                    {"$set": {"views": clean_views, "last_viewed_at": clean_viewed}},
+                )
+            except Exception:
+                pass
 
 
 def _ensure_likes_fields() -> None:
@@ -272,6 +314,42 @@ def _display_likes(doc: dict) -> int:
     startup and on write paths.
     """
     return len(_voter_ids(doc.get("liked_by")))
+
+
+def _display_views(doc: dict) -> int:
+    """Views count safe to return and resolve: never 500s, never negative."""
+    views = doc.get("views")
+    if isinstance(views, bool) or not isinstance(views, int) or views < 0:
+        return 0
+    return views
+
+
+def _check_view_cooldown(name: str, caller: str) -> bool:
+    """True when this view may be counted (first hit in the window).
+
+    Redis SET NX with expiry is the real gate; the in-memory map is a
+    best-effort fallback (swept when it grows). Never raises: on any
+    error the view counts (fail-open keeps the beacon honest about
+    real displays rather than dropping them).
+    """
+    key = f"views:cooldown:{name}:{caller}"
+    r = getattr(app.state, "redis", None)
+    if r is not None:
+        try:
+            return bool(r.set(key, 1, ex=VIEW_COOLDOWN_S, nx=True))
+        except Exception:
+            pass
+    now = time.monotonic()
+    if len(_view_cooldown) > 1000:
+        cutoff = now - VIEW_COOLDOWN_S
+        for other in list(_view_cooldown):
+            if _view_cooldown[other] <= cutoff:
+                del _view_cooldown[other]
+    last = _view_cooldown.get((name, caller), 0.0)
+    if now - last >= VIEW_COOLDOWN_S:
+        _view_cooldown[(name, caller)] = now
+        return True
+    return False
 
 
 def _check_like_rate_limit(caller: str) -> None:
@@ -459,9 +537,15 @@ def list_images():
     s3_client = getattr(app.state, "s3_client", None)
 
     for d in docs:
-        # Displayed count matches the write paths even for legacy or
-        # hand-corrupted docs (see _display_likes); never fails the listing.
+        # Displayed counts match the write paths even for legacy or
+        # hand-corrupted docs (see _display_likes/_display_views); never
+        # fails the listing.
         d["likes"] = _display_likes(d)
+        d["views"] = _display_views(d)
+        viewed = d.get("last_viewed_at")
+        d["last_viewed_at"] = (
+            viewed if viewed is None or isinstance(viewed, datetime) else None
+        )
         url = None
         key = cache_key(d["name"])
         # try cache first
@@ -609,9 +693,56 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
     created_dt = datetime.utcnow()
 
     # persist metadata in MongoDB and return result
-    doc = {"name": obj_name, "createdAt": created_dt, "likes": 0, "liked_by": []}
+    doc = {
+        "name": obj_name,
+        "createdAt": created_dt,
+        "likes": 0,
+        "liked_by": [],
+        "views": 0,
+        "last_viewed_at": None,
+    }
     app.state.db.images.insert_one(doc)
     return {"name": obj_name, "createdAt": created_dt.isoformat()}
+
+
+@app.post("/images/{name}/view", response_model=ViewResponse, status_code=202)
+def record_view(name: str, request: Request):
+    """Fire-and-forget view beacon. Always 202, never 5xx, by design:
+    counting is best-effort and must never break the gallery client.
+    404 only when the image doc itself is unknown. Repeat views from the
+    same caller inside VIEW_COOLDOWN_S return the current count
+    unincremented.
+    """
+    db = getattr(app.state, "db", None)
+    if db is None:
+        return ViewResponse(name=name, views=0)
+    doc = db.images.find_one({"name": name}, {"_id": 0})
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    caller = _caller_identity(request)
+    if not _check_view_cooldown(name, caller):
+        return ViewResponse(name=name, views=_display_views(doc))
+    try:
+        db.images.update_one(
+            {"name": name},
+            {"$inc": {"views": 1}, "$set": {"last_viewed_at": datetime.utcnow()}},
+        )
+    except Exception:
+        # Possibly wrong-typed views (hand edit) that $inc can't apply to:
+        # normalize once, then retry the count.
+        try:
+            db.images.update_one({"name": name}, {"$set": {"views": 0}})
+            db.images.update_one(
+                {"name": name},
+                {"$inc": {"views": 1}, "$set": {"last_viewed_at": datetime.utcnow()}},
+            )
+        except Exception as e:
+            print(f"view count write failed for {name!r}: {e}")
+            return ViewResponse(name=name, views=_display_views(doc))
+    updated = db.images.find_one({"name": name}, {"_id": 0})
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    return ViewResponse(name=name, views=_display_views(updated))
 
 
 def _apply_like_update(name: str, caller: str, like: bool) -> None:
