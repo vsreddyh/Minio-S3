@@ -5,7 +5,9 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 100;
+  /* Above the lightbox (z-index 200): signing in from inside a preview
+     must be clickable, not trapped underneath it. */
+  z-index: 300;
 }
 
 .modal {
