@@ -1,7 +1,32 @@
-import React, {useEffect, useState, useRef, useImperativeHandle, forwardRef} from 'react';
+import React, {useEffect, useMemo, useState, useRef, useImperativeHandle, forwardRef} from 'react';
 import Masonry from 'react-masonry-css';
 import { API_BASE_URL } from '../config';
 import './MasonryGrid.css';
+
+// localStorage key holding the viewer's liked image names (pre-auth stand-in
+// for a user id until sign-in lands in #14).
+const LIKED_KEY = 'minios3:liked';
+
+const loadLiked = () => {
+  try {
+    if (typeof localStorage === 'undefined') return new Set();
+    const raw = localStorage.getItem(LIKED_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(arr)) return new Set();
+    return new Set(arr.filter((x) => typeof x === 'string' && x));
+  } catch {
+    return new Set();
+  }
+};
+
+const saveLiked = (liked) => {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(LIKED_KEY, JSON.stringify([...liked]));
+  } catch {
+    // Private mode / quota: hearts still work for this page-load.
+  }
+};
 
 const MasonryGrid = forwardRef((props, ref) => {
   const [images, setImages] = useState([]);
@@ -11,6 +36,14 @@ const MasonryGrid = forwardRef((props, ref) => {
   // per load, so scrolling back and forth can't inflate views (the backend
   // cooldown window is only a backstop against refresh-spam).
   const viewedRef = useRef(new Set());
+  // Viewer's liked names, persisted across reloads until sign-in (#14).
+  const [likedSet, setLikedSet] = useState(loadLiked);
+  // Sort toggle: recent (newest first by createdAt) vs top (likes desc,
+  // views break ties — a UI ordering, not the worker's decayed score).
+  const [sortMode, setSortMode] = useState('recent');
+  // In-flight like/unlike per image: ignores double-clicks while the
+  // request runs so optimistic state can't race itself.
+  const pendingRef = useRef(new Set());
 
   const fetchImages = async () => {
     setLoading(true);
@@ -75,6 +108,93 @@ const MasonryGrid = forwardRef((props, ref) => {
     refreshImages: fetchImages
   }));
 
+  // Heart toggle with optimistic count; rolls back on API error and
+  // reconciles with the server count on success. likedSet is only ever
+  // touched through functional updates so concurrent toggles on other
+  // cards can't be clobbered by a stale closure.
+  const toggleLike = async (img) => {
+    const name = img && img.name;
+    if (!name || pendingRef.current.has(name)) return;
+    const wasLiked = likedSet.has(name);
+    const delta = wasLiked ? -1 : 1;
+    pendingRef.current.add(name);
+
+    const applyLiked = (fn) => {
+      setLikedSet((prev) => {
+        const next = new Set(prev);
+        fn(next);
+        saveLiked(next);
+        return next;
+      });
+    };
+    applyLiked((next) => {
+      if (wasLiked) {
+        next.delete(name);
+      } else {
+        next.add(name);
+      }
+    });
+    setImages((prev) =>
+      prev.map((it) =>
+        it.name === name
+          ? { ...it, likes: Math.max(0, (it.likes || 0) + delta) }
+          : it
+      )
+    );
+
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/images/${encodeURIComponent(name)}/${wasLiked ? 'unlike' : 'like'}`,
+        { method: 'POST' }
+      );
+      if (!res.ok) throw new Error(`Like API error: ${res.status}`);
+      const body = await res.json();
+      if (body && typeof body.likes === 'number') {
+        setImages((prev) =>
+          prev.map((it) => (it.name === name ? { ...it, likes: body.likes } : it))
+        );
+      }
+      if (body && typeof body.liked === 'boolean' && body.liked !== !wasLiked) {
+        applyLiked((next) => {
+          if (body.liked) {
+            next.add(name);
+          } else {
+            next.delete(name);
+          }
+        });
+      }
+    } catch (err) {
+      console.error('Failed to toggle like:', err);
+      // Roll back only this card's bit; other cards' concurrent toggles
+      // survive because the update is functional, not a stale snapshot.
+      applyLiked((next) => {
+        if (wasLiked) {
+          next.add(name);
+        } else {
+          next.delete(name);
+        }
+      });
+      setImages((prev) =>
+        prev.map((it) =>
+          it.name === name
+            ? { ...it, likes: Math.max(0, (it.likes || 0) - delta) }
+            : it
+        )
+      );
+    } finally {
+      pendingRef.current.delete(name);
+    }
+  };
+
+  const visibleImages = useMemo(() => {
+    const byLikes = (a, b) =>
+      (b.likes || 0) - (a.likes || 0) || (b.views || 0) - (a.views || 0);
+    if (sortMode === 'top') return [...images].sort(byLikes);
+    // Recent = newest first by creation time, not backend fetch order
+    // (the listing has no DB sort).
+    return [...images].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  }, [images, sortMode]);
+
   const breakpointCols = {
     default: 4,
     1100: 3,
@@ -100,22 +220,58 @@ const MasonryGrid = forwardRef((props, ref) => {
   );
 
   return (
+    <div className="gallery">
+      <div className="gallery-toolbar" role="group" aria-label="Sort images">
+        <button
+          type="button"
+          className={sortMode === 'recent' ? 'sort-btn active' : 'sort-btn'}
+          aria-pressed={sortMode === 'recent'}
+          onClick={() => setSortMode('recent')}
+        >
+          Recent
+        </button>
+        <button
+          type="button"
+          className={sortMode === 'top' ? 'sort-btn active' : 'sort-btn'}
+          aria-pressed={sortMode === 'top'}
+          onClick={() => setSortMode('top')}
+        >
+          Top
+        </button>
+      </div>
     <Masonry
       breakpointCols={breakpointCols}
       className="masonry-grid"
       columnClassName="masonry-grid_column"
     >
-      {images.map((img, idx) => (
-        <div key={idx} className="masonry-item masonry-view" data-name={img.name}>
+      {visibleImages.map((img, idx) => {
+        const liked = likedSet.has(img.name);
+        return (
+        <div key={img.name || idx} className="masonry-item masonry-view" data-name={img.name}>
           <img
             src={img.object_url}
             alt={img.alt || img.name || `image-${idx}`}
             loading="lazy"
             className="masonry-img"
           />
+          <button
+            type="button"
+            className={liked ? 'like-btn liked' : 'like-btn'}
+            aria-pressed={liked}
+            aria-label={liked ? `Unlike ${img.name}` : `Like ${img.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleLike(img);
+            }}
+          >
+            <span aria-hidden="true" className="like-heart">{liked ? '♥' : '♡'}</span>
+            <span className="like-count">{img.likes || 0}</span>
+          </button>
         </div>
-      ))}
+        );
+      })}
     </Masonry>
+    </div>
   );
 });
 
