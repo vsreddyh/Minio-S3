@@ -1371,6 +1371,9 @@ class FakeMinioUpload(FakeMinio):
     def put_object(self, bucket, name, data, length, content_type=None):
         self.buckets.setdefault(bucket, {})[name] = data.read()
 
+    def remove_object(self, bucket, name):
+        self.buckets.get(bucket, {}).pop(name, None)
+
 
 class FakeMinioFiles(FakeMinio):
     def __init__(self, files):
@@ -2149,11 +2152,58 @@ def test_upload_race_returns_winner(healthy_state):
 
     main.app.state.db = FakeDB([])
     main.app.state.db.images = RaceCollection([dict(winner)])
-    main.app.state.minio_client = FakeMinioUpload()
+    store = FakeMinioUpload()
+    main.app.state.minio_client = store
 
     out = _upload_bytes(jpg)
     assert out["name"] == "winner.jpg"
     assert out["createdAt"] == "2026-01-01T00:00:00"
+    # Loser's MinIO objects were cleaned up, not orphaned.
+    assert store.buckets.get("newbucket", {}) == {}
+
+
+def test_upload_reread_failure_is_503(healthy_state):
+    import hashlib
+
+    from pymongo.errors import DuplicateKeyError
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((32, 32))
+
+    class FlakyFindCollection(FakeCollection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._finds = 0
+
+        def find_one(self, filt=None, proj=None):
+            self._finds += 1
+            if self._finds == 1:
+                return None
+            raise RuntimeError("mongo timeout")
+
+        def insert_one(self, doc):
+            raise DuplicateKeyError("E11000 duplicate key")
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = FlakyFindCollection([])
+    main.app.state.minio_client = FakeMinioUpload()
+
+    async def run():
+        from fastapi import UploadFile
+
+        return await main.upload_image(
+            UploadFile(
+                file=io.BytesIO(jpg),
+                filename="a.jpg",
+                headers={"content-type": "image/jpeg"},
+            )
+        )
+
+    import asyncio as _asyncio
+
+    resp = _asyncio.run(run())
+    assert resp.status_code == 503
 
 
 def test_upload_lookup_failure_is_503(healthy_state):
@@ -2193,6 +2243,7 @@ def test_ensure_upload_index_is_sparse_unique(healthy_state):
             seen["kwargs"] = kwargs
             return "original_sha256_1"
 
+    main._upload_index_ready["images"] = False
     main.app.state.db = FakeDB([])
     main.app.state.db.images = IndexCollection([])
 

@@ -599,3 +599,34 @@ def test_creds_but_no_client_skips_as_unknown(monkeypatch):
     assert stats["skipped"] == 1
     assert stats["errors"] == 0
     assert db.images.docs[0]["tier"] == "cold"
+
+
+def test_backfill_hashes_missing_docs():
+    import hashlib
+
+    from app import sha256_backfill
+
+    docs = [
+        {"name": "new.png", "createdAt": "2026-01-01T00:00:00"},
+        {
+            "name": "done.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": "preset",
+        },
+        {"name": "gone.png", "createdAt": "2026-01-01T00:00:00"},
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "new.png", b"bytes-here")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb")
+
+    assert stats == {
+        "scanned": 3,
+        "hashed": 1,
+        "already": 1,
+        "missing_objects": 1,
+        "errors": 0,
+    }
+    assert db.images.docs[0]["original_sha256"] == hashlib.sha256(b"bytes-here").hexdigest()
+    assert "original_sha256" not in db.images.docs[2]

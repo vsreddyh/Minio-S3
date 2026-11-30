@@ -1099,6 +1099,11 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
             content={"detail": "Database not available"},
         )
 
+    # Retry the dedup index until it sticks: without it same-bytes races
+    # could double-store (uploads stay open regardless — worst case is
+    # a wasted copy, never a failed upload).
+    _ensure_upload_index(app.state.db)
+
     # create bucket if not exists
     try:
         found = minio_client.bucket_exists(MINIO_BUCKET)
@@ -1191,16 +1196,35 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
     try:
         app.state.db.images.insert_one(doc)
     except DuplicateKeyError:
-        # Lost a same-bytes race with a concurrent upload: return the
-        # winner instead of storing a second copy.
-        existing = app.state.db.images.find_one({"original_sha256": digest})
+        # Lost a same-bytes race with a concurrent upload: delete what this
+        # request just stored (original + variant are orphans now) and
+        # return the winner instead of a second copy.
+        for orphan in [obj_name] + (
+            [variant_info["variant"]] if variant_info["variant"] else []
+        ):
+            try:
+                minio_client.remove_object(MINIO_BUCKET, orphan)
+            except Exception as e:
+                print(f"WARNING: orphan cleanup failed for {orphan!r}: {e}")
+        try:
+            existing = app.state.db.images.find_one({"original_sha256": digest})
+        except Exception as e:
+            print(f"image lookup failed for duplicate upload: {e}")
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"detail": "Database not available"},
+            )
         if existing is not None:
             created = existing.get("createdAt")
             return {
                 "name": existing["name"],
                 "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
             }
-        raise
+        print(f"WARNING: duplicate winner vanished for hash {digest[:12]}...")
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "Database not available"},
+        )
     return {"name": obj_name, "createdAt": created_dt.isoformat()}
 
 
