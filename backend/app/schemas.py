@@ -10,6 +10,8 @@ class Image(BaseModel):
     likes: int = 0
     views: int = 0
     last_viewed_at: Optional[datetime] = None
+    tier: str = "cold"
+    score: float = 0.0
 
 
 class ImageOut(BaseModel):
@@ -21,6 +23,10 @@ class ImageOut(BaseModel):
     likes: int = 0
     views: int = 0
     last_viewed_at: Optional[datetime] = None
+    # Placement from the tiering worker (#11): hot = S3 copy, served
+    # S3-first; s3 = S3 copy kept below the hot threshold; cold = MinIO.
+    tier: str = "cold"
+    score: float = 0.0
 
 
 class LikeResponse(BaseModel):

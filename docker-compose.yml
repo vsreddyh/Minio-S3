@@ -55,6 +55,13 @@ services:
       # Views (fire-and-forget beacon; same identity model as likes)
       - VIEW_COOLDOWN_S=${VIEW_COOLDOWN_S:-300}
 
+      # Tiering (nightly worker; score = likes*W_L + views*W_V, halflife decay)
+      - TIER_W_LIKES=${TIER_W_LIKES:-3.0}
+      - TIER_W_VIEWS=${TIER_W_VIEWS:-1.0}
+      - TIER_HALFLIFE_DAYS=${TIER_HALFLIFE_DAYS:-7.0}
+      - TIER_PROMOTE=${TIER_PROMOTE:-10.0}
+      - TIER_DEMOTE=${TIER_DEMOTE:-2.0}
+
   # MongoDB service
   mongo:
     image: mongo:noble

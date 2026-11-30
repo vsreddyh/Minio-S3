@@ -113,10 +113,19 @@ class FakeMinio:
     def get_object(self, bucket, name):
         return FakeObject()
 
+    def presigned_get_object(self, bucket, name, expires=None):
+        return f"minio-url:{name}"
+
 
 class FakeS3:
     def list_buckets(self):
         return {}
+
+    def head_object(self, Bucket, Key):
+        return {}
+
+    def generate_presigned_url(self, op, Params=None, ExpiresIn=None):
+        return f"s3-url:{Params['Key']}"
 
 
 class FakeRedis:
@@ -234,6 +243,8 @@ def test_list_images_keeps_unresolvable_objects():
             "likes": 0,
             "views": 0,
             "last_viewed_at": None,
+            "tier": "cold",
+            "score": 0.0,
             "object_url": None,
         }
     ]
@@ -901,3 +912,77 @@ def test_list_images_503_when_mongo_raises(healthy_state):
     with pytest.raises(HTTPException) as exc:
         main.list_images()
     assert exc.value.status_code == 503
+
+
+def _listed(names_tiers):
+    main.app.state.minio_client = FakeMinio()
+    main.app.state.s3_client = FakeS3()
+    main.app.state.redis = None
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": name,
+                "createdAt": "2026-01-01T00:00:00",
+                "tier": tier,
+                "score": score,
+            }
+            for name, tier, score in names_tiers
+        ]
+    )
+    return {d["name"]: d for d in main.list_images()}
+
+
+def test_hot_images_served_from_s3_first(healthy_state):
+    by_name = _listed([("hot.png", "hot", 19.0), ("cold.png", "cold", 0.0)])
+
+    assert by_name["hot.png"]["object_url"] == "s3-url:hot.png"
+    assert by_name["cold.png"]["object_url"] == "minio-url:cold.png"
+    assert by_name["hot.png"]["tier"] == "hot"
+    assert by_name["hot.png"]["score"] == 19.0
+
+
+def test_s3_band_served_minio_first(healthy_state):
+    main.app.state.minio_client = FakeMinio()
+    main.app.state.s3_client = FakeS3()
+    main.app.state.redis = None
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "warm.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "tier": "s3",
+                "score": 5.0,
+            }
+        ]
+    )
+
+    docs = main.list_images()
+    assert docs[0]["object_url"] == "minio-url:warm.png"
+    assert docs[0]["tier"] == "s3"
+
+
+def test_ensure_tiering_fields_defaults(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {"name": "legacy.png", "createdAt": "2026-01-01T00:00:00"},
+            {
+                "name": "junk.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "tier": "volcano",
+                "score": "lots",
+            },
+        ]
+    )
+
+    main._ensure_tiering_fields()
+
+    by_name = {d["name"]: d for d in main.app.state.db.images.docs}
+    assert by_name["legacy.png"]["tier"] == "cold"
+    assert by_name["legacy.png"]["score"] == 0.0
+    assert by_name["junk.png"]["tier"] == "cold"
+    assert by_name["junk.png"]["score"] == 0.0
+
+
+def test_image_out_tier_score_defaults():
+    image = main.ImageOut(name="a.png", createdAt="2026-01-01T00:00:00")
+    assert (image.tier, image.score) == ("cold", 0.0)

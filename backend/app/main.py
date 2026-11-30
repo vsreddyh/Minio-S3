@@ -168,6 +168,42 @@ def startup_db_client():
 
     _ensure_likes_fields()
     _ensure_views_fields()
+    _ensure_tiering_fields()
+
+
+def _ensure_tiering_fields() -> None:
+    """Persisted defaults for docs predating the tiering worker (#11).
+
+    tier not in (hot/s3/cold) -> cold; score missing/wrong-typed/negative
+    -> 0.0. Best-effort; never breaks startup. The worker recomputes real
+    values on its next run.
+    """
+    db = getattr(app.state, "db", None)
+    if db is None:
+        return
+    try:
+        docs = list(db.images.find({}, {"_id": 0}))
+    except Exception:
+        return
+    for d in docs:
+        tier = d.get("tier")
+        score = d.get("score")
+        clean_tier = tier if tier in ("hot", "s3", "cold") else "cold"
+        clean_score = (
+            score
+            if isinstance(score, (int, float))
+            and not isinstance(score, bool)
+            and score >= 0
+            else 0.0
+        )
+        if tier != clean_tier or score != clean_score:
+            try:
+                db.images.update_one(
+                    {"name": d["name"]},
+                    {"$set": {"tier": clean_tier, "score": float(clean_score)}},
+                )
+            except Exception:
+                pass
 
 
 def _ensure_views_fields() -> None:
@@ -564,15 +600,28 @@ def list_images():
         elif not isinstance(created, datetime):
             print(f"skipping image doc with bad createdAt: {name!r}")
             continue
-        # Displayed counts match the write paths even for legacy or
-        # hand-corrupted docs (see _display_likes/_display_views); never
-        # fails the listing.
+        # Displayed engagement matches the write paths even for legacy or
+        # hand-corrupted docs; never fails the listing. Tier/score are the
+        # worker's placement signal (#11): default cold/0.0 until it runs.
         d["likes"] = _display_likes(d)
         d["views"] = _display_views(d)
         viewed = d.get("last_viewed_at")
         d["last_viewed_at"] = (
             viewed if viewed is None or isinstance(viewed, datetime) else None
         )
+        tier = d.get("tier")
+        d["tier"] = tier if tier in ("hot", "s3", "cold") else "cold"
+        score = d.get("score")
+        d["score"] = (
+            score
+            if isinstance(score, (int, float))
+            and not isinstance(score, bool)
+            and score >= 0
+            else 0.0
+        )
+        # Tier-aware resolution: hot images are S3-first (MinIO fallback);
+        # everything else stays MinIO-first (S3 fallback).
+        prefer_s3 = d["tier"] == "hot"
         url = None
         try:
             key = cache_key(name)
@@ -590,7 +639,7 @@ def list_images():
             kept.append(d)
             continue
 
-        # compute signed URL
+        # compute signed URL (tier-aware order; fall back to the other store)
         try:
             object_exists_in_minio = False
             if minio_client:
@@ -600,21 +649,44 @@ def list_images():
                 except S3Error:
                     object_exists_in_minio = False
 
-            if minio_client and object_exists_in_minio:
-                url = minio_client.presigned_get_object(
-                    MINIO_BUCKET, name, expires=timedelta(hours=1)
-                )
-            elif s3_client:
-                url = s3_client.generate_presigned_url(
-                    "get_object",
-                    Params={
-                        "Bucket": AWS_S3_BUCKET,
-                        "Key": f"{name}",
-                    },
-                    ExpiresIn=3600,
-                )
+            object_exists_in_s3 = False
+            if s3_client:
+                try:
+                    s3_client.head_object(Bucket=AWS_S3_BUCKET, Key=name)
+                    object_exists_in_s3 = True
+                except Exception:
+                    object_exists_in_s3 = False
+
+            if prefer_s3:
+                if s3_client and object_exists_in_s3:
+                    url = s3_client.generate_presigned_url(
+                        "get_object",
+                        Params={
+                            "Bucket": AWS_S3_BUCKET,
+                            "Key": f"{name}",
+                        },
+                        ExpiresIn=3600,
+                    )
+                elif minio_client and object_exists_in_minio:
+                    url = minio_client.presigned_get_object(
+                        MINIO_BUCKET, name, expires=timedelta(hours=1)
+                    )
             else:
-                url = None
+                if minio_client and object_exists_in_minio:
+                    url = minio_client.presigned_get_object(
+                        MINIO_BUCKET, name, expires=timedelta(hours=1)
+                    )
+                elif s3_client and object_exists_in_s3:
+                    url = s3_client.generate_presigned_url(
+                        "get_object",
+                        Params={
+                            "Bucket": AWS_S3_BUCKET,
+                            "Key": f"{name}",
+                        },
+                        ExpiresIn=3600,
+                    )
+                else:
+                    url = None
         except Exception as e:
             print(f"Error generating signed URL: {e}")
             url = None
@@ -733,6 +805,8 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
         "liked_by": [],
         "views": 0,
         "last_viewed_at": None,
+        "tier": "cold",
+        "score": 0.0,
     }
     app.state.db.images.insert_one(doc)
     return {"name": obj_name, "createdAt": created_dt.isoformat()}

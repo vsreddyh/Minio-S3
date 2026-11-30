@@ -1,0 +1,281 @@
+"""Tests for popularity-driven tiering (issue #11). No services needed."""
+
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from app import tiering
+
+
+@pytest.fixture(autouse=True)
+def frozen_now(monkeypatch):
+    # run_once() scores against the wall clock; pin it so engagement
+    # fixtures stay fresh and decay math stays deterministic.
+    monkeypatch.setattr(tiering, "_now", lambda: datetime(2026, 1, 10))
+
+
+class FakeMinioObj:
+    def __init__(self, data):
+        self._data = data
+        self.content_type = "image/png"
+
+    def read(self):
+        return self._data
+
+    def close(self):
+        pass
+
+    def release_conn(self):
+        pass
+
+
+class FakeMinioStore:
+    def __init__(self):
+        self.buckets = {}
+
+    def _b(self, bucket):
+        return self.buckets.setdefault(bucket, {})
+
+    def put_bytes(self, bucket, name, data=b"img"):
+        self._b(bucket)[name] = data
+
+    def stat_object(self, bucket, name):
+        if name not in self._b(bucket):
+            raise Exception("NoSuchKey")
+        return SimpleNamespace(content_type="image/png")
+
+    def get_object(self, bucket, name):
+        if name not in self._b(bucket):
+            raise Exception("NoSuchKey")
+        return FakeMinioObj(self._b(bucket)[name])
+
+
+class FakeS3Store:
+    def __init__(self):
+        self.buckets = {}
+
+    def put_bytes(self, bucket, name, data=b"img"):
+        self.buckets.setdefault(bucket, {})[name] = data
+
+    def head_object(self, Bucket, Key):
+        if Key not in self.buckets.get(Bucket, {}):
+            raise Exception("NotFound")
+        return {}
+
+    def put_object(self, Bucket, Key, Body, ContentType=None):
+        self.buckets.setdefault(Bucket, {})[Key] = Body
+        return {}
+
+    def delete_object(self, Bucket, Key):
+        self.buckets.get(Bucket, {}).pop(Key, None)
+        return {}
+
+
+class FakeRedisStore:
+    def __init__(self):
+        self.deleted = []
+
+    def delete(self, key):
+        self.deleted.append(key)
+        return 1
+
+
+class FakeImages:
+    def __init__(self, docs):
+        self.docs = docs
+
+    def find(self, *args, **kwargs):
+        return list(self.docs)
+
+    def find_one(self, filt=None, proj=None):
+        for doc in self.docs:
+            if all(doc.get(k) == v for k, v in (filt or {}).items()):
+                return doc
+        return None
+
+    def update_one(self, filt, update):
+        for doc in self.docs:
+            if all(doc.get(k) == v for k, v in (filt or {}).items()):
+                for op, changes in update.items():
+                    if op == "$set":
+                        doc.update(changes)
+                    elif op == "$inc":
+                        for k, v in changes.items():
+                            doc[k] = int(doc.get(k, 0) or 0) + v
+                return SimpleNamespace(matched_count=1)
+        return SimpleNamespace(matched_count=0)
+
+
+class FakeDB:
+    def __init__(self, docs):
+        self.images = FakeImages(docs)
+
+
+def cfg(**over):
+    base = dict(tiering.DEFAULTS)
+    base.update(over)
+    return base
+
+
+def test_compute_score_fresh():
+    now = datetime(2026, 1, 10)
+    score = tiering.compute_score(
+        2, 4, now, now - timedelta(days=1), now, 3.0, 1.0, 7.0
+    )
+    assert score == 10.0
+
+
+def test_compute_score_decays_with_age():
+    now = datetime(2026, 1, 31)
+    fresh = tiering.compute_score(10, 0, None, now, now, 3.0, 1.0, 7.0)
+    stale = tiering.compute_score(
+        10, 0, None, now - timedelta(days=30), now, 3.0, 1.0, 7.0
+    )
+    assert fresh == 30.0
+    assert 0.0 < stale < 5.0
+
+
+def test_compute_score_corrupt_inputs_zero():
+    now = datetime(2026, 1, 10)
+    assert tiering.compute_score("oops", None, None, None, now, 3.0, 1.0, 7.0) == 0.0
+    assert tiering.compute_score(True, -5, None, None, now, 3.0, 1.0, 7.0) == 0.0
+
+
+def test_decide_tier_hysteresis():
+    assert tiering.decide_tier(10.0, False, 10.0, 2.0) == "hot"
+    assert tiering.decide_tier(25.0, True, 10.0, 2.0) == "hot"
+    assert tiering.decide_tier(1.9, True, 10.0, 2.0) == "cold"
+    assert tiering.decide_tier(1.9, False, 10.0, 2.0) == "cold"
+    assert tiering.decide_tier(2.0, True, 10.0, 2.0) == "s3"
+    assert tiering.decide_tier(5.0, True, 10.0, 2.0) == "s3"
+    assert tiering.decide_tier(5.0, False, 10.0, 2.0) == "cold"
+
+
+def _run(docs, minio_names=(), s3_names=(), **cfg_over):
+    minio = FakeMinioStore()
+    for n in minio_names:
+        minio.put_bytes("mb", n)
+    s3 = FakeS3Store()
+    for n in s3_names:
+        s3.put_bytes("sb", n)
+    redis = FakeRedisStore()
+    db = FakeDB(docs)
+    stats = tiering.run_once(db, minio, s3, redis, cfg(**cfg_over), "mb", "sb")
+    return db, minio, s3, redis, stats
+
+
+def test_promote_hot_to_s3():
+    docs = [
+        {
+            "name": "hot.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 5,
+            "liked_by": ["a"],
+            "views": 4,
+            "last_viewed_at": datetime(2026, 1, 10),
+        }
+    ]
+    db, minio, s3, redis, stats = _run(docs, minio_names=("hot.png",))
+
+    assert "hot.png" in s3.buckets["sb"]
+    assert s3.buckets["sb"]["hot.png"] == b"img"
+    doc = db.images.docs[0]
+    assert doc["tier"] == "hot"
+    assert doc["score"] == 19.0
+    assert "hot.png" in minio.buckets["mb"]  # MinIO never purged
+    assert "signedurl:hot.png" in redis.deleted
+    assert (stats["promoted"], stats["demoted"], stats["errors"]) == (1, 0, 0)
+
+
+def test_demote_cold_from_s3():
+    docs = [
+        {
+            "name": "cold.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 0,
+            "liked_by": [],
+            "views": 0,
+            "tier": "hot",
+        }
+    ]
+    db, minio, s3, redis, stats = _run(
+        docs, minio_names=("cold.png",), s3_names=("cold.png",)
+    )
+
+    assert "cold.png" not in s3.buckets.get("sb", {})
+    assert "cold.png" in minio.buckets["mb"]  # source of truth kept
+    assert db.images.docs[0]["tier"] == "cold"
+    assert "signedurl:cold.png" in redis.deleted
+    assert (stats["promoted"], stats["demoted"]) == (0, 1)
+
+
+def test_untouched_never_leaves_minio():
+    docs = [{"name": "tail.png", "createdAt": datetime(2026, 1, 10)}]
+    db, minio, s3, redis, stats = _run(docs, minio_names=("tail.png",))
+
+    assert s3.buckets.get("sb", {}) == {}
+    assert db.images.docs[0]["tier"] == "cold"
+    assert db.images.docs[0]["score"] == 0.0
+    assert stats["promoted"] == stats["demoted"] == stats["errors"] == 0
+
+
+def test_band_keeps_s3_copy_as_s3_tier():
+    docs = [
+        {
+            "name": "warm.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 1,
+            "views": 2,
+            "last_viewed_at": datetime(2026, 1, 10),
+        }
+    ]
+    db, minio, s3, redis, stats = _run(
+        docs, minio_names=("warm.png",), s3_names=("warm.png",)
+    )
+
+    assert "warm.png" in s3.buckets["sb"]  # no flap on the copy
+    assert db.images.docs[0]["tier"] == "s3"
+    assert db.images.docs[0]["score"] == 5.0
+    assert (stats["promoted"], stats["demoted"]) == (0, 0)
+
+
+def test_neither_store_is_error_not_loss():
+    docs = [{"name": "ghost.png", "createdAt": datetime(2026, 1, 10), "tier": "s3"}]
+    db, minio, s3, redis, stats = _run(docs)
+
+    assert stats["errors"] == 1
+    assert stats["promoted"] == stats["demoted"] == 0
+    assert db.images.docs[0]["tier"] == "s3"  # left as-is, score still stored
+    assert db.images.docs[0]["score"] == 0.0
+
+
+def test_s3_only_survivor_tiered_s3():
+    docs = [{"name": "orphan.png", "createdAt": datetime(2026, 1, 10), "likes": 9}]
+    db, minio, s3, redis, stats = _run(docs, s3_names=("orphan.png",))
+
+    assert db.images.docs[0]["tier"] == "s3"  # honest S3-only state, no purge
+    assert stats["s3_only"] == 1
+    assert stats["errors"] == 0
+
+
+def test_minio_down_uses_s3_copy_without_promote():
+    docs = [
+        {
+            "name": "hot.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 9,
+            "tier": "cold",
+        }
+    ]
+    db = FakeDB(docs)
+    s3 = FakeS3Store()
+    s3.put_bytes("sb", "hot.png")
+    stats = tiering.run_once(
+        db, None, s3, FakeRedisStore(), cfg(), "mb", "sb"
+    )
+
+    assert db.images.docs[0]["score"] == 27.0
+    assert db.images.docs[0]["tier"] == "s3"  # S3-only read, no MinIO to copy
+    assert stats["s3_only"] == 1
+    assert stats["errors"] == 0

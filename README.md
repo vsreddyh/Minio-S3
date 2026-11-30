@@ -1,8 +1,9 @@
 # MinIO-S3 — Cost-Optimized Image Ingestion Pipeline
 
-Uploads hit self-hosted MinIO for fast, bursty ingest; a nightly cron mirrors
-curated files to AWS S3 and purges MinIO. Reads go through short-lived presigned
-URLs cached in Redis. Metadata lives in MongoDB.
+Uploads hit self-hosted MinIO for fast, bursty ingest; a nightly worker scores
+engagement and copies hot images to AWS S3 (cold tail stays MinIO-only).
+Reads go through short-lived presigned URLs cached in Redis. Metadata lives
+in MongoDB.
 
 ## Architecture
 
@@ -45,8 +46,17 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   `healthy`/`unavailable`, Mongo decides between `healthy` and `degraded`.
 - Nightly sync (`backend/cronjob.sh`, midnight cron in the backend image): the
   entrypoint persists the container environment to `/etc/minio-sync.env`,
-  the job recreates the `mc` aliases, runs `mc mirror --overwrite` MinIO → S3,
-  deletes mirrored objects, and invalidates `signedurl:<obj>` in Redis.
+  the job runs the popularity-tiering worker (`python3 -m app.tiering`),
+  which scores every image (`likes * TIER_W_LIKES + views * TIER_W_VIEWS`
+  with `TIER_HALFLIFE_DAYS` exponential decay from `last_viewed_at`) and
+  converges placement with hysteresis: score ≥ `TIER_PROMOTE` → `hot`
+  (copied to S3, served S3-first); score < `TIER_DEMOTE` → `cold` (S3 copy
+  deleted, MinIO only); in between keeps placement (`s3` = S3 copy kept,
+  served MinIO-first). MinIO is never deleted from, so no object ends up
+  in neither store; changed placements invalidate `signedurl:<obj>` in
+  Redis. `tier` + `score` are stored on each doc and visible in
+  `GET /images`, which resolves hot images S3-first and the rest
+  MinIO-first.
 
 ## Run (Docker Compose)
 
@@ -95,5 +105,6 @@ The tests mock the backing services and do not require Docker.
   humans into one identity.
 - MongoDB, MinIO, S3, and Redis clients silently degrade to `None` when they are
   unreachable; the API still starts and `/health` shows which service is down.
-- The frontend shows a broken image if `object_url` is `null` (object not yet
-  mirrored or already purged).
+- The frontend shows a broken image if `object_url` is `null` (object in
+  neither store — only possible if it was deleted out-of-band, since the
+  tiering worker never purges MinIO).
