@@ -2312,3 +2312,72 @@ def test_upload_heals_missing_canonical_object(healthy_state):
     assert stored["original_bytes"] == len(jpg)
     # Bytes healed in place under the same names.
     assert set(store.buckets["newbucket"]) == {"canon.jpg", "canon.webp"}
+
+
+class CountingMinioUpload(FakeMinioUpload):
+    def __init__(self):
+        super().__init__()
+        self.puts = []
+
+    def put_object(self, bucket, name, data, length, content_type=None):
+        self.puts.append(name)
+        return super().put_object(bucket, name, data, length, content_type)
+
+
+def test_upload_heals_missing_variant_only(healthy_state):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((64, 48))
+    digest = hashlib.sha256(jpg).hexdigest()
+    doc = {
+        "name": "canon.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": "canon.webp",
+        "variant_bytes": 10,
+        "original_bytes": len(jpg),
+        "bytes_saved": 1,
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+    # Original present, variant file missing: heal only the variant.
+    store = CountingMinioUpload()
+    store.buckets.setdefault("newbucket", {})["canon.jpg"] = jpg
+    main.app.state.minio_client = store
+
+    out = _upload_bytes(jpg, filename="other-name.jpg")
+    assert out["name"] == "canon.jpg"
+    # Only the variant was (re)stored; the original was not rewritten.
+    assert store.puts == ["canon.webp"]
+    stored = main.app.state.db.images.docs[0]
+    assert stored["variant"] == "canon.webp"
+    assert stored["variant_bytes"] > 0
+
+
+def test_upload_heal_drops_untranscodable_variant(healthy_state, monkeypatch):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((32, 32))
+    digest = hashlib.sha256(jpg).hexdigest()
+    doc = {
+        "name": "odd.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": "odd.webp",
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+    store = FakeMinioUpload()
+    main.app.state.minio_client = store
+    monkeypatch.setattr(main.variants, "make_webp_variant", lambda body: None)
+
+    out = _upload_bytes(jpg, filename="other.jpg")
+    assert out["name"] == "odd.jpg"
+    stored = main.app.state.db.images.docs[0]
+    assert stored["variant"] is None
+    assert stored["bytes_saved"] == 0
+    # Old variant file removed; no unreferenced leftovers.
+    assert "odd.webp" not in store.buckets.get("newbucket", {})
+    assert set(store.buckets.get("newbucket", {})) == {"odd.jpg"}

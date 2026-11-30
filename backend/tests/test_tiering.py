@@ -638,6 +638,7 @@ def test_backfill_hashes_missing_docs():
         "already": 1,
         "missing_objects": 1,
         "merged": 0,
+        "pruned": 0,
         "errors": 0,
     }
     assert db.images.docs[0]["original_sha256"] == hashlib.sha256(b"bytes-here").hexdigest()
@@ -746,3 +747,76 @@ def test_backfill_merges_already_hashed_duplicates():
     assert keeper["liked_by"] == ["x", "y"]
     assert keeper["views"] == 5
     assert "dup.png" not in minio.buckets["mb"]
+
+
+def test_backfill_merge_uses_canonical_voter_math():
+    from app import sha256_backfill
+
+    docs = [
+        {
+            "name": "keep.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "likes": 99,
+            "liked_by": "alice",
+            "views": "oops",
+        },
+        {
+            "name": "dup.png",
+            "createdAt": "2026-01-02T00:00:00",
+            "likes": 1,
+            "liked_by": [" alice ", "", None, 7, "bob"],
+            "views": 4,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "keep.png", b"same-bytes")
+    minio.put_bytes("mb", "dup.png", b"same-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb")
+
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    assert [d["name"] for d in db.images.docs] == ["keep.png"]
+    keeper = db.images.docs[0]
+    # Non-list liked_by coerces to []; padded/empty/non-string dropped.
+    assert keeper["liked_by"] == ["alice", "bob"]
+    assert keeper["likes"] == 2
+    # Wrong-typed views count as 0, matching GET /images.
+    assert keeper["views"] == 4
+
+
+def test_backfill_prune_missing_drops_dead_docs():
+    from app import sha256_backfill
+
+    docs = [
+        {"name": "live.png", "createdAt": "2026-01-01T00:00:00"},
+        {"name": "ghost.png", "createdAt": "2026-01-01T00:00:00"},
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "live.png", b"img-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(
+        db, minio, "mb", prune_missing=True
+    )
+
+    assert stats["hashed"] == 1
+    assert stats["missing_objects"] == 0
+    assert stats["pruned"] == 1
+    assert stats["errors"] == 0
+    assert [d["name"] for d in db.images.docs] == ["live.png"]
+
+
+def test_backfill_without_prune_keeps_dead_docs():
+    from app import sha256_backfill
+
+    docs = [{"name": "ghost.png", "createdAt": "2026-01-01T00:00:00"}]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb")
+
+    assert stats["missing_objects"] == 1
+    assert stats["pruned"] == 0
+    assert len(db.images.docs) == 1

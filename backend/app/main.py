@@ -1128,14 +1128,27 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
             content={"detail": "Database not available"},
         )
     heal = False
+    heal_variant = False
     if existing is not None:
         try:
             minio_client.stat_object(MINIO_BUCKET, existing["name"])
-            created = existing.get("createdAt")
-            return {
-                "name": existing["name"],
-                "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
-            }
+            claimed = existing.get("variant")
+            if isinstance(claimed, str) and claimed:
+                try:
+                    minio_client.stat_object(MINIO_BUCKET, claimed)
+                except S3Error as se:
+                    if _s3_error_code(se) in _MISSING_S3_CODES:
+                        heal_variant = True
+                except Exception:
+                    pass
+            if not heal_variant:
+                created = existing.get("createdAt")
+                return {
+                    "name": existing["name"],
+                    "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
+                }
+            print(f"variant missing for re-uploaded bytes; healing {claimed!r} in place")
+            obj_name = existing["name"]
         except S3Error as e:
             if _s3_error_code(e) not in _MISSING_S3_CODES:
                 # Unverifiable, not missing: hand back the canonical doc;
@@ -1162,19 +1175,17 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
         if "." in file.filename:
             ext = file.filename.split(".")[-1]
         obj_name = f"{uuid4().hex}.{ext}" if ext else uuid4().hex
-    try:
-        minio_client.put_object(
-            MINIO_BUCKET,
-            obj_name,
-            data=io.BytesIO(body),
-            length=len(body),
-            content_type=file.content_type,
-        )
-    except S3Error as e:
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"detail": f"MinIO upload failed: {e}"},
-        )
+    # (Re)store the original bytes, unless we are only healing a missing
+    # variant over an already-verified original (re-putting identical bytes
+    # would be a wasted large write).
+    if heal or existing is None:
+        try:
+            minio_client.put_object(MINIO_BUCKET, obj_name, data=io.BytesIO(body), length=len(body), content_type=file.content_type)
+        except S3Error as e:
+            return JSONResponse(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                content={"detail": f"MinIO upload failed: {e}"},
+            )
 
     # Transcode alongside the original (never fails the upload: junk in,
     # no variant out). Runs in a thread so Pillow (method=6, slowest/best)
@@ -1200,9 +1211,20 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
 
     created_dt = datetime.utcnow()
 
-    if heal:
-        # Re-upload of bytes whose canonical object went missing: bytes are
-        # restored under the same names; engagement history untouched.
+    if heal or heal_variant:
+        # Re-upload of identical bytes whose stored bytes went missing:
+        # bytes are restored under the same names; engagement history
+        # untouched. Covers a missing original, a missing variant, or both.
+        old_variant = existing.get("variant")
+        if not (isinstance(old_variant, str) and old_variant):
+            old_variant = None
+        if old_variant and old_variant != variant_info["variant"]:
+            # Stale variant file (transcode now yields nothing): remove it so
+            # it cannot linger unreferenced while the doc points elsewhere.
+            try:
+                minio_client.remove_object(MINIO_BUCKET, old_variant)
+            except Exception as e:
+                print(f"WARNING: stale variant cleanup failed for {old_variant!r}: {e}")
         try:
             app.state.db.images.update_one(
                 {"name": obj_name},
