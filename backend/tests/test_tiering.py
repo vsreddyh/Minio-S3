@@ -4,8 +4,18 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from minio.error import S3Error
 
 from app import tiering
+
+
+class FakeS3Error(Exception):
+    """Boto-shaped error: code attr + response dict, like ClientError."""
+
+    def __init__(self, code="NoSuchKey"):
+        super().__init__(code)
+        self.code = code
+        self.response = {"Error": {"Code": code}}
 
 
 @pytest.fixture(autouse=True)
@@ -42,12 +52,12 @@ class FakeMinioStore:
 
     def stat_object(self, bucket, name):
         if name not in self._b(bucket):
-            raise Exception("NoSuchKey")
+            raise S3Error("NoSuchKey", "missing", "", "", "", None)
         return SimpleNamespace(content_type="image/png")
 
     def get_object(self, bucket, name):
         if name not in self._b(bucket):
-            raise Exception("NoSuchKey")
+            raise S3Error("NoSuchKey", "missing", "", "", "", None)
         return FakeMinioObj(self._b(bucket)[name])
 
 
@@ -60,7 +70,7 @@ class FakeS3Store:
 
     def head_object(self, Bucket, Key):
         if Key not in self.buckets.get(Bucket, {}):
-            raise Exception("NotFound")
+            raise FakeS3Error("NoSuchKey")
         return {}
 
     def put_object(self, Bucket, Key, Body, ContentType=None):
@@ -331,3 +341,72 @@ def test_aws_region_legacy_fallback(monkeypatch):
     assert tiering._aws_region() == "eu-west-1"
     monkeypatch.setenv("AWS_REGION", "ap-south-1")
     assert tiering._aws_region() == "ap-south-1"
+
+
+class OutageMinio(FakeMinioStore):
+    def stat_object(self, bucket, name):
+        raise RuntimeError("connection refused")
+
+
+class TimeoutS3(FakeS3Store):
+    def head_object(self, Bucket, Key):
+        raise RuntimeError("timeout")
+
+
+def test_minio_outage_skips_placement_not_neither():
+    docs = [
+        {
+            "name": "a.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 9,
+            "tier": "hot",
+        }
+    ]
+    db = FakeDB(docs)
+    redis = FakeRedisStore()
+    stats = tiering.run_once(
+        db, OutageMinio(), FakeS3Store(), redis, cfg(), "mb", "sb"
+    )
+
+    # Not absence: no loss reported, tier kept, score still stored.
+    assert stats["skipped"] == 1
+    assert stats["errors"] == 0
+    assert db.images.docs[0]["tier"] == "hot"
+    assert db.images.docs[0]["score"] == 27.0
+    assert redis.deleted == []
+
+
+def test_s3_timeout_keeps_copy_and_tier():
+    docs = [
+        {
+            "name": "warm.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 1,
+            "views": 2,
+            "last_viewed_at": datetime(2026, 1, 10),
+            "tier": "s3",
+        }
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "warm.png")
+    s3 = TimeoutS3()
+    s3.put_bytes("sb", "warm.png")
+    redis = FakeRedisStore()
+    stats = tiering.run_once(db, minio, s3, redis, cfg(), "mb", "sb")
+
+    # Unknown S3 state: neither demote (copy stays) nor re-tier.
+    assert stats["skipped"] == 1
+    assert stats["demoted"] == 0
+    assert db.images.docs[0]["tier"] == "s3"
+    assert "warm.png" in s3.buckets["sb"]
+
+
+def test_is_missing_storage_error_shapes():
+    assert tiering._is_missing_storage_error(FakeS3Error("NoSuchKey"))
+    assert tiering._is_missing_storage_error(FakeS3Error("404"))
+    assert tiering._is_missing_storage_error(
+        S3Error("NoSuchKey", "m", "", "", "", None)
+    )
+    assert not tiering._is_missing_storage_error(RuntimeError("timeout"))
+    assert not tiering._is_missing_storage_error(FakeS3Error("AccessDenied"))

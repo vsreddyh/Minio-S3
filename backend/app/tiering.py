@@ -9,7 +9,9 @@ Recency comes from ``last_viewed_at`` (falling back to ``createdAt``).
 Placement uses hysteresis so scores hovering near a boundary don't flap:
 
     score >= PROMOTE            -> hot (ensure S3 copy, serve S3-first)
-    score <  DEMOTE             -> cold (drop S3 copy, MinIO only)
+    score <  DEMOTE             -> cold, dropping the S3 copy — but only
+                                   when a MinIO copy exists (an S3-only
+                                   last copy below promote stays s3)
     else, S3 copy exists        -> s3 (keep copy, serve MinIO-first)
     else                        -> cold
 
@@ -122,20 +124,41 @@ def decide_tier(score: float, has_s3: bool, promote: float, demote: float) -> st
     return "s3" if has_s3 else "cold"
 
 
-def _minio_has(minio_client, bucket: str, name: str) -> bool:
+_MISSING_CODES = {"NoSuchKey", "NoSuchBucket", "NoSuchObject", "NotFound", "404"}
+
+
+def _is_missing_storage_error(e: Exception) -> bool:
+    """True only for provable absence (S3Error code / boto error response).
+
+    Anything else (timeouts, refused connections, denied) is *unknown*,
+    never absence: placement must not move on it.
+    """
+    if getattr(e, "code", None) in _MISSING_CODES:
+        return True
+    response = getattr(e, "response", None)
+    if isinstance(response, dict):
+        err = response.get("Error", {})
+        if isinstance(err, dict) and err.get("Code") in _MISSING_CODES:
+            return True
+    return False
+
+
+def _check_minio(minio_client, bucket: str, name: str):
+    """True/False/None = present / provably absent / unknown (outage)."""
     try:
         minio_client.stat_object(bucket, name)
         return True
-    except Exception:
-        return False
+    except Exception as e:
+        return False if _is_missing_storage_error(e) else None
 
 
-def _s3_has(s3_client, bucket: str, name: str) -> bool:
+def _check_s3(s3_client, bucket: str, name: str):
+    """True/False/None = present / provably absent / unknown (outage)."""
     try:
         s3_client.head_object(Bucket=bucket, Key=name)
         return True
-    except Exception:
-        return False
+    except Exception as e:
+        return False if _is_missing_storage_error(e) else None
 
 
 def _copy_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name: str) -> None:
@@ -173,7 +196,7 @@ def run_once(db, minio_client, s3_client, redis_client, cfg: dict,
     Never raises on a per-doc failure: the error is logged and counted,
     so one bad object can't abort the nightly run.
     """
-    stats = {"scanned": 0, "promoted": 0, "demoted": 0, "s3_only": 0, "errors": 0}
+    stats = {"scanned": 0, "promoted": 0, "demoted": 0, "s3_only": 0, "errors": 0, "skipped": 0}
     try:
         docs = list(db.images.find({}, {"_id": 0}))
     except Exception as e:
@@ -199,16 +222,23 @@ def run_once(db, minio_client, s3_client, redis_client, cfg: dict,
                 cfg[TIER_HALFLIFE_DAYS],
             )
             has_minio = (
-                _minio_has(minio_client, minio_bucket, name)
+                _check_minio(minio_client, minio_bucket, name)
                 if minio_client is not None
                 else False
             )
             has_s3 = (
-                _s3_has(s3_client, s3_bucket, name)
+                _check_s3(s3_client, s3_bucket, name)
                 if s3_client is not None
                 else False
             )
             prev_tier = d.get("tier")
+            if has_minio is None or has_s3 is None:
+                # Outage, not absence: never move placement or report loss
+                # on a blip. Score is still stored; tier is kept as-is.
+                print(f"WARNING: {name!r} stores unreachable; skipping placement")
+                stats["skipped"] += 1
+                _store(db, name, score, None, prev_tier)
+                continue
             if not has_minio and not has_s3:
                 print(f"ERROR: {name!r} exists in neither store; leaving tier as-is")
                 stats["errors"] += 1
