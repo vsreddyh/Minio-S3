@@ -22,6 +22,13 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   that does not fail the rest of the listing.
 - `GET /images/file/{name}` streams the object bytes from MinIO only (404 when
   the object is missing).
+- `POST /images/{name}/like` / `POST /images/{name}/unlike` record an
+  idempotent like for the caller's IP (`liked_by` set + `likes` count in
+  MongoDB, included in `GET /images`). No sign-in yet (see limitations), so
+  callers behind the same NAT share one identity; behind a reverse proxy set
+  `TRUSTED_PROXY_CIDRS` so `X-Forwarded-For` is honored from your proxies
+  only. State-changing actions are rate-limited to 30/min per caller
+  (`LIKE_RATE_LIMIT` / `LIKE_RATE_WINDOW_S`); repeat no-ops are free.
 - `GET /health` pings all four backing services. Overall status is `degraded`
   (HTTP 503) whenever any service reports `error`; when every service is
   `healthy`/`unavailable`, Mongo decides between `healthy` and `degraded`.
@@ -72,7 +79,9 @@ The tests mock the backing services and do not require Docker.
 
 ## Known limitations
 
-- No auth, delete endpoint, or pagination yet.
+- No auth (see #14), delete endpoint, or pagination yet. Likes are keyed to
+  client IP until sign-in lands, so NAT/proxy sharing collapses multiple
+  humans into one identity.
 - MongoDB, MinIO, S3, and Redis clients silently degrade to `None` when they are
   unreachable; the API still starts and `/health` shows which service is down.
 - The frontend shows a broken image if `object_url` is `null` (object not yet

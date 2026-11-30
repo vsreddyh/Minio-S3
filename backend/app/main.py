@@ -2,6 +2,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List
 from datetime import datetime, timedelta
+import ipaddress
 import os
 import time
 from dotenv import load_dotenv
@@ -40,11 +41,31 @@ AWS_S3_BUCKET = os.getenv("AWS_S3_BUCKET", "minioands3")
 REDIS_URL = os.getenv("REDIS_URL", "redis://:redispassword123@localhost:6379/0")
 # print(f"AWS S3 Config: {AWS_ACCESS_KEY_ID}, {AWS_REGION}, {AWS_S3_BUCKET}")
 
-# Likes rate limit: max like/unlike actions per caller per window.
+# Likes rate limit: max state-changing like/unlike actions per caller per window.
 LIKE_RATE_LIMIT = int(os.getenv("LIKE_RATE_LIMIT", "30"))
 LIKE_RATE_WINDOW_S = int(os.getenv("LIKE_RATE_WINDOW_S", "60"))
 # In-memory fallback when Redis is unavailable (per-process only).
 _like_rate_buckets: dict = {}
+
+# CIDRs of reverse proxies whose X-Forwarded-For may be trusted (comma
+# separated, e.g. "10.0.0.0/8, 172.16.0.0/12"). Empty by default: XFF is
+# ignored and the direct peer IP identifies the caller. Only set this when
+# the backend is actually behind those proxies, otherwise anyone can mint
+# identities via a spoofed header.
+def _parse_trusted_proxy_cidrs() -> list:
+    nets = []
+    for part in os.getenv("TRUSTED_PROXY_CIDRS", "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            pass
+    return nets
+
+
+_TRUSTED_PROXY_NETS = _parse_trusted_proxy_cidrs()
 
 app = FastAPI(title="minios3 Backend - FastAPI")
 
@@ -122,23 +143,40 @@ def startup_db_client():
 
 
 def _ensure_likes_fields() -> None:
-    """Persisted backfill for docs written before likes existed (issue #9).
+    """Persisted reconcile for docs predating (or corrupted since) likes.
 
-    GET /images also defaults missing likes to 0 in-memory, but direct-Mongo
-    consumers (popularity tiering in #11, aggregations/sorts on `likes`)
-    need the fields on the stored docs. Failures are swallowed so a
-    half-reachable Mongo never breaks startup.
+    Rewrites every doc whose `likes`/`liked_by` is missing, wrong-typed,
+    negative, or divergent from `len(liked_by)` so stored docs match what
+    the API returns and what direct-Mongo consumers (#11) read. Runs at
+    startup; failures are swallowed so a half-reachable Mongo never
+    breaks boot. Small one-time pass over the image collection.
     """
     db = getattr(app.state, "db", None)
     if db is None:
         return
-    for field, default in (("likes", 0), ("liked_by", [])):
-        try:
-            db.images.update_many(
-                {field: {"$exists": False}}, {"$set": {field: default}}
-            )
-        except Exception:
-            pass
+    try:
+        docs = list(db.images.find({}, {"_id": 0}))
+    except Exception:
+        return
+    for d in docs:
+        liked_by = d.get("liked_by")
+        if not isinstance(liked_by, list):
+            liked_by = []
+        likes = d.get("likes")
+        # bool is an int subclass; True/False are not valid counts.
+        if (
+            isinstance(likes, bool)
+            or not isinstance(likes, int)
+            or likes != len(liked_by)
+            or not isinstance(d.get("liked_by"), list)
+        ):
+            try:
+                db.images.update_one(
+                    {"name": d["name"]},
+                    {"$set": {"likes": len(liked_by), "liked_by": liked_by}},
+                )
+            except Exception:
+                pass
 
 
 @app.on_event("shutdown")
@@ -149,17 +187,52 @@ def shutdown_db_client():
 
 
 def _caller_identity(request: Request) -> str:
-    """Pre-auth per-caller id: the direct peer IP.
+    """Pre-auth per-caller id.
 
-    X-Forwarded-For is deliberately ignored: it is client-controlled, so
-    trusting it would let anyone mint a fresh identity per request and
-    farm likes / vote as someone else. Real auth is issue #14.
+    Default: the direct peer IP. X-Forwarded-For is honored only when the
+    peer itself is a configured trusted proxy (TRUSTED_PROXY_CIDRS) and
+    the first entry parses as an IP — otherwise anyone could mint fresh
+    identities with a spoofed header. Behind NAT (or the "anonymous"
+    fallback) several humans can share one id: a known pre-auth
+    limitation, fixed properly by sign-in (issue #14).
     """
     client = getattr(request, "client", None) if request else None
-    host = getattr(client, "host", None)
-    if host:
-        return host
-    return "anonymous"
+    peer = getattr(client, "host", None) or "anonymous"
+    if peer == "anonymous":
+        return peer
+    try:
+        if not any(
+            ipaddress.ip_address(peer) in net for net in _TRUSTED_PROXY_NETS
+        ):
+            return peer
+    except ValueError:
+        return peer
+    forwarded = request.headers.get("x-forwarded-for") if request else None
+    if forwarded:
+        first = forwarded.split(",")[0].strip()
+        try:
+            return str(ipaddress.ip_address(first))
+        except ValueError:
+            pass
+    return peer
+
+
+def _display_likes(doc: dict) -> int:
+    """Likes count safe to return: never 500s, never negative.
+
+    `liked_by` is the source of truth, so a stored `likes` that is
+    missing, wrong-typed, negative, or divergent is displayed as the set
+    size — exactly what the like/unlike endpoints return after their
+    reconcile. GET stays side-effect-free; persistence of the heal
+    happens at startup and on write paths.
+    """
+    liked_by = doc.get("liked_by")
+    if isinstance(liked_by, list):
+        return len(liked_by)
+    try:
+        return max(int(doc.get("likes", 0) or 0), 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _check_like_rate_limit(caller: str) -> None:
@@ -347,8 +420,9 @@ def list_images():
     s3_client = getattr(app.state, "s3_client", None)
 
     for d in docs:
-        # Backfill likes for docs written before the likes field existed.
-        d.setdefault("likes", 0)
+        # Displayed count matches the write paths even for legacy or
+        # hand-corrupted docs (see _display_likes); never fails the listing.
+        d["likes"] = _display_likes(d)
         url = None
         key = cache_key(d["name"])
         # try cache first
@@ -501,20 +575,63 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
     return {"name": obj_name, "createdAt": created_dt.isoformat()}
 
 
+def _apply_like_update(name: str, caller: str, like: bool) -> None:
+    """Conditional like/unlike write, tolerating hand-corrupted docs.
+
+    The atomic filter ($ne / membership) makes repeat calls idempotent.
+    If the stored doc has a wrong-typed `likes`/`liked_by` that $inc /
+    $addToSet / $pull cannot apply to, normalize the doc once and retry.
+    """
+    if like:
+        filt: dict = {"name": name, "liked_by": {"$ne": caller}}
+        update: dict = {
+            "$addToSet": {"liked_by": caller},
+            "$inc": {"likes": 1},
+        }
+    else:
+        filt = {"name": name, "liked_by": caller}
+        update = {"$pull": {"liked_by": caller}, "$inc": {"likes": -1}}
+    try:
+        app.state.db.images.update_one(filt, update)
+        return
+    except Exception:
+        pass
+    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    liked_by = doc.get("liked_by")
+    if not isinstance(liked_by, list):
+        liked_by = []
+    app.state.db.images.update_one(
+        {"name": name}, {"$set": {"likes": len(liked_by), "liked_by": liked_by}}
+    )
+    app.state.db.images.update_one(filt, update)
+
+
 def _like_status(name: str, caller: str) -> LikeResponse:
     doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
     if doc is None:
         # Deleted between the existence check and this read.
         raise HTTPException(status_code=404, detail="Image not found")
-    liked_by = doc.get("liked_by") or []
+    liked_by = doc.get("liked_by")
+    if not isinstance(liked_by, list):
+        liked_by = []
     true_count = len(liked_by)
-    if int(doc.get("likes", 0) or 0) != true_count:
-        # Heal count-vs-set divergence (legacy edits, torn writes):
+    try:
+        stored = None if isinstance(doc.get("likes"), bool) else int(
+            doc.get("likes", 0) or 0
+        )
+    except (TypeError, ValueError):
+        stored = None
+    if stored != true_count or not isinstance(doc.get("liked_by"), list):
+        # Heal count-vs-set divergence (legacy edits, torn writes, or a
+        # wrong-typed value that would otherwise 500 on int()/$inc):
         # liked_by is the source of truth, so every like/unlike call
-        # converges the stored count instead of drifting further.
+        # converges the stored doc instead of drifting further.
         try:
             app.state.db.images.update_one(
-                {"name": name}, {"$set": {"likes": true_count}}
+                {"name": name},
+                {"$set": {"likes": true_count, "liked_by": liked_by}},
             )
         except Exception:
             pass
@@ -530,15 +647,13 @@ def like_image(name: str, request: Request):
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
     caller = _caller_identity(request)
-    if caller in (doc.get("liked_by") or []):
+    liked_by = doc.get("liked_by")
+    if isinstance(liked_by, list) and caller in liked_by:
         return _like_status(name, caller)  # no-op: consumes no quota
     _check_like_rate_limit(caller)
     # Atomic: only increment when this caller hasn't liked yet. Also backfills
     # pre-likes docs (missing liked_by/likes) via $addToSet/$inc.
-    app.state.db.images.update_one(
-        {"name": name, "liked_by": {"$ne": caller}},
-        {"$addToSet": {"liked_by": caller}, "$inc": {"likes": 1}},
-    )
+    _apply_like_update(name, caller, like=True)
     return _like_status(name, caller)
 
 
@@ -551,11 +666,11 @@ def unlike_image(name: str, request: Request):
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
     caller = _caller_identity(request)
-    if caller not in (doc.get("liked_by") or []):
-        return _like_status(name, caller)  # no-op: consumes no quota
+    liked_by = doc.get("liked_by")
+    if not isinstance(liked_by, list) or caller not in liked_by:
+        # Absent (or corrupt, which _like_status heals) membership: nothing
+        # to remove and no quota consumed.
+        return _like_status(name, caller)
     _check_like_rate_limit(caller)
-    app.state.db.images.update_one(
-        {"name": name, "liked_by": caller},
-        {"$pull": {"liked_by": caller}, "$inc": {"likes": -1}},
-    )
+    _apply_like_update(name, caller, like=False)
     return _like_status(name, caller)

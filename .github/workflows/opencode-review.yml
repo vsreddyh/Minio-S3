@@ -11,7 +11,7 @@ name: opencode-review
 # "ask" - and nothing can answer a prompt in CI, so the job sat until its
 # timeout. The repo-root opencode.json grants /tmp/* (the CLI's matcher turns
 # "*" into ".*", so that covers nested temp dirs too); do not delete it as
-# dead config (see #319).
+# dead config (see #15).
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]

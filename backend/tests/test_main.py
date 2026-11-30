@@ -1,6 +1,7 @@
 """Lightweight tests that do not require MongoDB, MinIO, S3, or Redis."""
 
 import asyncio
+import ipaddress
 import time
 from types import SimpleNamespace
 
@@ -334,6 +335,20 @@ def test_caller_identity_ignores_forwarded_header():
     assert main._caller_identity(req) == "1.1.1.1"
 
 
+def test_caller_identity_trusts_xff_only_from_trusted_proxy(monkeypatch):
+    monkeypatch.setattr(
+        main, "_TRUSTED_PROXY_NETS", [ipaddress.ip_network("10.0.0.0/8")]
+    )
+    # Trusted proxy peer: leftmost XFF entry wins ...
+    assert main._caller_identity(_req("10.1.2.3", xff="9.9.9.9")) == "9.9.9.9"
+    # ... untrusted peer: spoofed header ignored ...
+    assert main._caller_identity(_req("1.1.1.1", xff="9.9.9.9")) == "1.1.1.1"
+    # ... garbage XFF from a trusted proxy falls back to the peer ...
+    assert main._caller_identity(_req("10.1.2.3", xff="not-an-ip")) == "10.1.2.3"
+    # ... and a trusted proxy without XFF is just itself.
+    assert main._caller_identity(_req("10.1.2.3")) == "10.1.2.3"
+
+
 def test_spoofed_header_cannot_farm_likes(healthy_state):
     main.app.state.db = FakeDB(
         [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
@@ -346,14 +361,31 @@ def test_spoofed_header_cannot_farm_likes(healthy_state):
 
 def test_ensure_likes_fields_persists_backfill(healthy_state):
     main.app.state.db = FakeDB(
-        [{"name": "legacy.png", "createdAt": "2026-01-01T00:00:00"}]
+        [
+            {"name": "legacy.png", "createdAt": "2026-01-01T00:00:00"},
+            {
+                "name": "divergent.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 5,
+                "liked_by": ["a"],
+            },
+            {
+                "name": "corrupt.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": "oops",
+                "liked_by": "not-a-list",
+            },
+        ]
     )
 
     main._ensure_likes_fields()
 
-    doc = main.app.state.db.images.docs[0]
-    assert doc["likes"] == 0
-    assert doc["liked_by"] == []
+    by_name = {d["name"]: d for d in main.app.state.db.images.docs}
+    assert by_name["legacy.png"]["likes"] == 0
+    assert by_name["legacy.png"]["liked_by"] == []
+    assert by_name["divergent.png"]["likes"] == 1
+    assert by_name["corrupt.png"]["likes"] == 0
+    assert by_name["corrupt.png"]["liked_by"] == []
 
 
 def test_like_heals_divergent_count(healthy_state):
@@ -378,6 +410,39 @@ def test_like_status_missing_doc_is_404(healthy_state):
     with pytest.raises(HTTPException) as exc:
         main._like_status("gone.png", "1.1.1.1")
     assert exc.value.status_code == 404
+
+
+def test_list_and_like_agree_on_corrupt_docs(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "neg.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": -5,
+                "liked_by": ["a", "b"],
+            },
+            {
+                "name": "wrongtype.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": "oops",
+                "liked_by": ["a"],
+            },
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    # GET never 500s and matches the write-path count ...
+    docs = main.list_images()
+    assert [d["likes"] for d in docs] == [2, 1]
+
+    # ... and the write path heals the stored doc instead of 500ing.
+    out = main.like_image("wrongtype.png", _req("9.9.9.9"))
+    assert (out.likes, out.liked) == (2, True)
+    stored = main.app.state.db.images.find_one({"name": "wrongtype.png"})
+    assert stored["likes"] == 2
+    assert sorted(stored["liked_by"]) == ["9.9.9.9", "a"]
 
 
 def test_redis_stuck_key_gets_ttl_and_recovers(healthy_state):
