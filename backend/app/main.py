@@ -1069,6 +1069,98 @@ def _is_s3_not_found(e: Exception) -> bool:
     return _s3_error_code(e) in _MISSING_S3_CODES
 
 
+def _s3_forget_best_effort(key, context):
+    """Best-effort S3 removal for upload-path cleanup. Never raises.
+
+    Verified (head/delete/head): a stale variant left in S3 would be
+    served S3-first for hot docs forever, since tiering only copies a
+    variant whose S3 key is absent. Failures warn; the upload itself
+    still succeeds.
+    """
+    s3_client = getattr(app.state, "s3_client", None)
+    if s3_client is None or not AWS_S3_BUCKET or not key:
+        return
+    try:
+        try:
+            s3_client.head_object(Bucket=AWS_S3_BUCKET, Key=key)
+        except Exception as e:
+            if _s3_error_code(e) in _MISSING_S3_CODES:
+                return
+            print(f"WARNING: cannot verify S3 object {key!r} for {context}: {e}")
+            return
+        try:
+            s3_client.delete_object(Bucket=AWS_S3_BUCKET, Key=key)
+        except Exception as e:
+            print(f"WARNING: S3 cleanup failed for {key!r} during {context}: {e}")
+            return
+        try:
+            s3_client.head_object(Bucket=AWS_S3_BUCKET, Key=key)
+        except Exception as e:
+            if _s3_error_code(e) in _MISSING_S3_CODES:
+                return
+            print(f"WARNING: S3 cleanup unverified for {key!r} during {context}: {e}")
+            return
+        print(f"WARNING: S3 cleanup did not take effect for {key!r} during {context}")
+    except Exception as e:
+        print(f"WARNING: S3 cleanup failed for {key!r} during {context}: {e}")
+
+
+def _s3_refresh_variant_best_effort(key, body, context):
+    """Refresh a surviving S3 variant with freshly written bytes. Never raises.
+
+    Same-name variant rewrites leave the S3 copy stale; tiering will not
+    recopy a present key, so hot docs would serve it S3-first forever.
+    Refresh inline when a copy exists (no-op when absent — tiering copies
+    on promotion); if the refresh fails, drop the key so tiering recopies
+    fresh bytes later instead of serving stale ones.
+    """
+    s3_client = getattr(app.state, "s3_client", None)
+    if s3_client is None or not AWS_S3_BUCKET or not key or not body:
+        return
+    try:
+        s3_client.head_object(Bucket=AWS_S3_BUCKET, Key=key)
+    except Exception as e:
+        if _s3_error_code(e) in _MISSING_S3_CODES:
+            return
+        print(f"WARNING: cannot verify S3 variant {key!r} for {context}: {e}")
+        return
+    try:
+        s3_client.put_object(
+            Bucket=AWS_S3_BUCKET, Key=key, Body=body, ContentType="image/webp"
+        )
+    except Exception as e:
+        print(f"WARNING: S3 variant refresh failed for {key!r} during {context}: {e}")
+        _s3_forget_best_effort(key, context)
+
+
+def _minio_forget_verified(minio_client, bucket, key, context, attempts=3):
+    """Verified MinIO removal with retries. Never raises.
+
+    Returns True only on confirmed absence. A lost upload race leaves
+    uuid-named objects no doc references (the backfill only converges
+    referenced docs), so an unverified orphan leaks permanently — retry
+    transient blips and report loudly instead of warning once.
+    """
+    for attempt in range(max(int(attempts), 1)):
+        try:
+            minio_client.remove_object(bucket, key)
+        except Exception as e:
+            print(f"WARNING: orphan cleanup failed for {key!r} during {context} "
+                  f"(attempt {attempt + 1}): {e}")
+            continue
+        try:
+            minio_client.stat_object(bucket, key)
+        except Exception as e:
+            if _s3_error_code(e) in _MISSING_S3_CODES:
+                return True
+            print(f"WARNING: orphan cleanup unverified for {key!r} during {context} "
+                  f"(attempt {attempt + 1}): {e}")
+            continue
+        print(f"WARNING: orphan cleanup did not take effect for {key!r} during {context} "
+              f"(attempt {attempt + 1})")
+    return False
+
+
 @app.post("/images/upload", response_model=dict)
 async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)):
     """Upload a file to MinIO and persist metadata to MongoDB.
@@ -1217,10 +1309,21 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
         if old_variant and old_variant != variant_info["variant"]:
             # Stale variant file (transcode now yields nothing): remove it so
             # it cannot linger unreferenced while the doc points elsewhere.
+            # The variant rides tiering to S3, so the S3 copy must go too —
+            # otherwise it lingers with no referencing doc forever.
             try:
                 minio_client.remove_object(MINIO_BUCKET, old_variant)
             except Exception as e:
                 print(f"WARNING: stale variant cleanup failed for {old_variant!r}: {e}")
+            _s3_forget_best_effort(old_variant, f"heal of {obj_name!r}")
+        elif variant_info["variant"]:
+            # Same variant name with freshly written bytes: refresh a
+            # surviving S3 copy so hot docs do not serve stale bytes
+            # S3-first until the next tiering run (no-op when S3 holds no
+            # copy — tiering copies on promotion).
+            _s3_refresh_variant_best_effort(
+                variant_info["variant"], variant, f"heal of {obj_name!r}"
+            )
         try:
             app.state.db.images.update_one(
                 {"name": obj_name},
@@ -1262,14 +1365,19 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
     except DuplicateKeyError:
         # Lost a same-bytes race with a concurrent upload: delete what this
         # request just stored (original + variant are orphans now) and
-        # return the winner instead of a second copy.
+        # return the winner instead of a second copy. S3 needs no cleanup:
+        # tiering only copies referenced docs, so these uuid names never
+        # reached S3. MinIO deletes are retried and verified — an
+        # unverified orphan is unreferenced forever (the backfill only
+        # converges referenced docs), so a persistent failure is an ERROR.
         for orphan in [obj_name] + (
             [variant_info["variant"]] if variant_info["variant"] else []
         ):
-            try:
-                minio_client.remove_object(MINIO_BUCKET, orphan)
-            except Exception as e:
-                print(f"WARNING: orphan cleanup failed for {orphan!r}: {e}")
+            if not _minio_forget_verified(
+                minio_client, MINIO_BUCKET, orphan, f"race loser {digest[:12]}..."
+            ):
+                print(f"ERROR: orphan {orphan!r} may still exist after race loss; "
+                      f"no doc references it and no worker revisits it")
         try:
             existing = app.state.db.images.find_one({"original_sha256": digest})
         except Exception as e:

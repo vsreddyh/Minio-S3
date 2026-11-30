@@ -1084,3 +1084,106 @@ def test_backfill_merge_folds_recency_and_placement():
     assert keeper["score"] == 42.0
     assert keeper["tier"] == "hot"
     assert keeper["views"] == 3
+
+
+def test_backfill_merge_dead_keeper_yields_to_live_duplicate():
+    from app import sha256_backfill
+
+    digest = "deadbeef"
+    docs = [
+        {
+            "name": "old.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": digest,
+            "likes": 1,
+            "liked_by": ["a"],
+            "views": 1,
+        },
+        {
+            "name": "new.png",
+            "createdAt": "2026-01-09T00:00:00",
+            "original_sha256": digest,
+            "likes": 2,
+            "liked_by": ["b", "c"],
+            "views": 4,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    # Keeper's object deleted out-of-band; only the duplicate survives.
+    minio.put_bytes("mb", "new.png", b"sole-surviving-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(
+        db, minio, "mb", FakeS3Store(), "sb"
+    )
+
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    # Live duplicate becomes the keeper; its bytes are untouched.
+    assert [d["name"] for d in db.images.docs] == ["new.png"]
+    keeper = db.images.docs[0]
+    assert keeper["likes"] == 3
+    assert keeper["views"] == 5
+    assert minio.buckets["mb"]["new.png"] == b"sole-surviving-bytes"
+
+
+def test_backfill_merge_both_dead_converges_docs():
+    from app import sha256_backfill
+
+    digest = "deadbeef"
+    docs = [
+        {
+            "name": "old.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": digest,
+            "views": 1,
+        },
+        {
+            "name": "new.png",
+            "createdAt": "2026-01-09T00:00:00",
+            "original_sha256": digest,
+            "views": 2,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+
+    stats = sha256_backfill.backfill_missing_hashes(
+        db, minio, "mb", FakeS3Store(), "sb"
+    )
+
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    assert [d["name"] for d in db.images.docs] == ["old.png"]
+    assert db.images.docs[0]["views"] == 3
+
+
+def test_backfill_merge_unknown_liveness_skips():
+    from app import sha256_backfill
+
+    class OutageMinio(FakeMinioStore):
+        def stat_object(self, bucket, name):
+            raise RuntimeError("minio timeout")
+
+    digest = "deadbeef"
+    docs = [
+        {
+            "name": "old.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": digest,
+        },
+        {
+            "name": "new.png",
+            "createdAt": "2026-01-09T00:00:00",
+            "original_sha256": digest,
+        },
+    ]
+    db = FakeDB(docs)
+
+    stats = sha256_backfill.backfill_missing_hashes(
+        db, OutageMinio(), "mb", FakeS3Store(), "sb"
+    )
+
+    assert stats["merged"] == 0
+    assert stats["errors"] == 1
+    assert len(db.images.docs) == 2

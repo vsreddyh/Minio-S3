@@ -22,7 +22,8 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   an existing DB: backfill hashes and converge any legacy duplicates with
   `docker compose exec backend python3 -m app.sha256_backfill` (merges
   engagement — earliest-created doc keeps the hash with summed views,
-  canonical voters, most-recent view time and carried-forward score/tier;
+  canonical voters, most-recent view time and carried-forward score/tier
+  (a dead keeper never absorbs a live duplicate: the live copy wins);
   deletes verified-unreferenced copies including S3 ones when
   credentials are present; `--prune-missing` additionally drops hashless
   docs whose objects are proven gone from every reachable store — S3-only
