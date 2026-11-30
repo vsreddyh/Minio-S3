@@ -1,6 +1,8 @@
 """Lightweight tests that do not require MongoDB, MinIO, S3, or Redis."""
 
 import asyncio
+import ipaddress
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +17,70 @@ class FakeCollection:
 
     def find(self, *args, **kwargs):
         return list(self.docs)
+
+    def _matches(self, doc, filt):
+        for key, cond in (filt or {}).items():
+            if isinstance(cond, dict) and "$exists" in cond:
+                if (key in doc) != bool(cond["$exists"]):
+                    return False
+            elif isinstance(cond, dict) and "$ne" in cond:
+                val = cond["$ne"]
+                cur = doc.get(key)
+                if isinstance(cur, list):
+                    if val in cur:
+                        return False
+                elif cur == val:
+                    return False
+            elif key == "liked_by" and not isinstance(cond, dict):
+                cur = doc.get(key) or []
+                if cond not in cur:
+                    return False
+            else:
+                if doc.get(key) != cond:
+                    return False
+        return True
+
+    def _apply_update(self, doc, update):
+        for op, changes in update.items():
+            if op == "$addToSet":
+                for k, v in changes.items():
+                    doc.setdefault(k, [])
+                    if v not in doc[k]:
+                        doc[k].append(v)
+            elif op == "$inc":
+                for k, v in changes.items():
+                    doc[k] = int(doc.get(k, 0) or 0) + v
+            elif op == "$pull":
+                for k, v in changes.items():
+                    doc[k] = [x for x in (doc.get(k) or []) if x != v]
+            elif op == "$set":
+                for k, v in changes.items():
+                    doc[k] = v
+
+    def find_one(self, filt=None, proj=None):
+        for doc in self.docs:
+            if self._matches(doc, filt):
+                return doc
+        return None
+
+    def update_one(self, filt, update):
+        for doc in self.docs:
+            if self._matches(doc, filt):
+                self._apply_update(doc, update)
+                return SimpleNamespace(matched_count=1, modified_count=1)
+        return SimpleNamespace(matched_count=0, modified_count=0)
+
+    def update_many(self, filt, update):
+        n = 0
+        for doc in self.docs:
+            if self._matches(doc, filt):
+                self._apply_update(doc, update)
+                n += 1
+        return SimpleNamespace(matched_count=n, modified_count=n)
+
+    def insert_one(self, doc):
+        self.docs.append(dict(doc))
+        return SimpleNamespace(inserted_id=None)
 
 
 class FakeDB:
@@ -57,17 +123,56 @@ class FakeRedis:
         return True
 
 
+class FakeRedisWindow:
+    """Minimal Redis double exercising the atomic-window rate-limit path."""
+
+    def __init__(self):
+        self.vals = {}
+        self.with_ttl = set()
+
+    def ping(self):
+        return True
+
+    def set(self, key, val, ex=None, nx=False):
+        if nx and key in self.vals:
+            return None
+        self.vals[key] = int(val)
+        if ex is not None:
+            self.with_ttl.add(key)
+        return True
+
+    def incr(self, key):
+        self.vals[key] = int(self.vals.get(key, 0)) + 1
+        return self.vals[key]
+
+    def ttl(self, key):
+        if key not in self.vals:
+            return -2
+        return 100 if key in self.with_ttl else -1
+
+    def expire(self, key, secs):
+        self.with_ttl.add(key)
+        return True
+
+
 @pytest.fixture
 def healthy_state():
     main.app.state.db = FakeDB()
     main.app.state.minio_client = FakeMinio()
     main.app.state.s3_client = FakeS3()
     main.app.state.redis = FakeRedis()
+    main._like_rate_buckets.clear()
     yield
     main.app.state.db = None
     main.app.state.minio_client = None
     main.app.state.s3_client = None
     main.app.state.redis = None
+    main._like_rate_buckets.clear()
+
+
+def _req(host="1.2.3.4", xff=None):
+    headers = {"x-forwarded-for": xff} if xff else {}
+    return SimpleNamespace(headers=headers, client=SimpleNamespace(host=host))
 
 
 def test_root():
@@ -123,6 +228,441 @@ def test_list_images_keeps_unresolvable_objects():
         {
             "name": "missing.png",
             "createdAt": "2026-01-01T00:00:00",
+            "likes": 0,
             "object_url": None,
         }
     ]
+
+
+def test_list_images_includes_likes():
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "a.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 3,
+                "liked_by": ["x", "y", "z"],
+            }
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    docs = main.list_images()
+
+    assert docs[0]["likes"] == 3
+    assert docs[0]["object_url"] is None
+
+
+def test_like_is_idempotent_per_caller(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    first = main.like_image("a.png", _req("9.9.9.9"))
+    assert (first.name, first.likes, first.liked) == ("a.png", 1, True)
+
+    second = main.like_image("a.png", _req("9.9.9.9"))
+    assert (second.name, second.likes, second.liked) == ("a.png", 1, True)
+
+    other = main.like_image("a.png", _req("8.8.8.8"))
+    assert (other.likes, other.liked) == (2, True)
+
+
+def test_unlike_is_idempotent_and_clamps_at_zero(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    main.like_image("a.png", _req("9.9.9.9"))
+    out = main.unlike_image("a.png", _req("9.9.9.9"))
+    assert (out.likes, out.liked) == (0, False)
+
+    again = main.unlike_image("a.png", _req("9.9.9.9"))
+    assert (again.likes, again.liked) == (0, False)
+
+
+def test_like_404_for_unknown_image(healthy_state):
+    with pytest.raises(HTTPException) as exc:
+        main.like_image("nope.png", _req())
+    assert exc.value.status_code == 404
+
+    with pytest.raises(HTTPException) as exc:
+        main.unlike_image("nope.png", _req())
+    assert exc.value.status_code == 404
+
+
+def test_like_rate_limited_shared_bucket(healthy_state, monkeypatch):
+    monkeypatch.setattr(main, "LIKE_RATE_LIMIT", 2)
+    monkeypatch.setattr(main, "LIKE_RATE_WINDOW_S", 60)
+    main.app.state.db = FakeDB(
+        [
+            {"name": "a.png", "createdAt": "2026-01-01T00:00:00"},
+            {"name": "b.png", "createdAt": "2026-01-01T00:00:00"},
+        ]
+    )
+
+    # like + unlike share one 2-action budget ...
+    main.like_image("a.png", _req("7.7.7.7"))
+    main.unlike_image("a.png", _req("7.7.7.7"))
+    with pytest.raises(HTTPException) as exc:
+        main.like_image("b.png", _req("7.7.7.7"))
+    assert exc.value.status_code == 429
+
+
+def test_like_noop_consumes_no_quota(healthy_state, monkeypatch):
+    monkeypatch.setattr(main, "LIKE_RATE_LIMIT", 2)
+    monkeypatch.setattr(main, "LIKE_RATE_WINDOW_S", 60)
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    main.like_image("a.png", _req("7.7.7.7"))
+    # Repeated no-ops are free ...
+    main.like_image("a.png", _req("7.7.7.7"))
+    main.like_image("a.png", _req("7.7.7.7"))
+    # ... so one quota unit is still left for a real action.
+    out = main.unlike_image("a.png", _req("7.7.7.7"))
+    assert (out.likes, out.liked) == (0, False)
+    with pytest.raises(HTTPException) as exc:
+        main.like_image("a.png", _req("7.7.7.7"))
+    assert exc.value.status_code == 429
+
+
+def test_caller_identity_ignores_forwarded_header():
+    req = _req("1.1.1.1", xff="9.9.9.9, 10.0.0.1")
+    assert main._caller_identity(req) == "1.1.1.1"
+
+
+def test_caller_identity_trusts_xff_only_from_trusted_proxy(monkeypatch):
+    monkeypatch.setattr(
+        main, "_TRUSTED_PROXY_NETS", [ipaddress.ip_network("10.0.0.0/8")]
+    )
+    # Trusted proxy peer: rightmost untrusted entry wins ...
+    assert main._caller_identity(_req("10.1.2.3", xff="9.9.9.9")) == "9.9.9.9"
+    # ... a spoofed leftmost entry can't shadow the proxy-appended client IP.
+    assert (
+        main._caller_identity(_req("10.1.2.3", xff="9.9.9.9, 8.8.8.8"))
+        == "8.8.8.8"
+    )
+    # ... trusted hops inside the chain are skipped ...
+    assert (
+        main._caller_identity(_req("10.1.2.3", xff="7.7.7.7, 10.9.9.9"))
+        == "7.7.7.7"
+    )
+    # ... all-trusted chain falls back to the peer ...
+    assert main._caller_identity(_req("10.1.2.3", xff="10.9.9.9")) == "10.1.2.3"
+    # ... untrusted peer: spoofed header ignored ...
+    assert main._caller_identity(_req("1.1.1.1", xff="9.9.9.9")) == "1.1.1.1"
+    # ... garbage XFF from a trusted proxy falls back to the peer ...
+    assert main._caller_identity(_req("10.1.2.3", xff="not-an-ip")) == "10.1.2.3"
+    # ... and a trusted proxy without XFF is just itself.
+    assert main._caller_identity(_req("10.1.2.3")) == "10.1.2.3"
+
+
+def test_spoofed_header_cannot_farm_likes(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    main.like_image("a.png", _req("1.1.1.1", xff="9.9.9.9"))
+    out = main.like_image("a.png", _req("1.1.1.1", xff="10.0.0.1"))
+    assert (out.likes, out.liked) == (1, True)
+
+
+def test_ensure_likes_fields_persists_backfill(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {"name": "legacy.png", "createdAt": "2026-01-01T00:00:00"},
+            {
+                "name": "divergent.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 5,
+                "liked_by": ["a"],
+            },
+            {
+                "name": "corrupt.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": "oops",
+                "liked_by": "not-a-list",
+            },
+        ]
+    )
+
+    main._ensure_likes_fields()
+
+    by_name = {d["name"]: d for d in main.app.state.db.images.docs}
+    assert by_name["legacy.png"]["likes"] == 0
+    assert by_name["legacy.png"]["liked_by"] == []
+    assert by_name["divergent.png"]["likes"] == 1
+    assert by_name["corrupt.png"]["likes"] == 0
+    assert by_name["corrupt.png"]["liked_by"] == []
+
+
+def test_like_heals_divergent_count(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "a.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 5,
+                "liked_by": [],
+            }
+        ]
+    )
+
+    out = main.like_image("a.png", _req("1.1.1.1"))
+    assert out.likes == 1
+    assert main.app.state.db.images.docs[0]["likes"] == 1
+
+
+def test_like_status_missing_doc_is_404(healthy_state):
+    main.app.state.db = FakeDB([])
+    with pytest.raises(HTTPException) as exc:
+        main._like_status("gone.png", "1.1.1.1")
+    assert exc.value.status_code == 404
+
+
+def test_list_and_like_agree_on_corrupt_docs(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "neg.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": -5,
+                "liked_by": ["a", "b"],
+            },
+            {
+                "name": "wrongtype.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": "oops",
+                "liked_by": ["a"],
+            },
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    # GET never 500s and matches the write-path count ...
+    docs = main.list_images()
+    assert [d["likes"] for d in docs] == [2, 1]
+
+    # ... and the write path heals the stored doc instead of 500ing.
+    out = main.like_image("wrongtype.png", _req("9.9.9.9"))
+    assert (out.likes, out.liked) == (2, True)
+    stored = main.app.state.db.images.find_one({"name": "wrongtype.png"})
+    assert stored["likes"] == 2
+    assert sorted(stored["liked_by"]) == ["9.9.9.9", "a"]
+
+
+def test_corrupt_liked_by_reads_zero_on_both_paths(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "badset.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 3,
+                "liked_by": "oops",
+            }
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    assert main.list_images()[0]["likes"] == 0
+
+    out = main.like_image("badset.png", _req("1.1.1.1"))
+    assert (out.likes, out.liked) == (1, True)
+    stored = main.app.state.db.images.find_one({"name": "badset.png"})
+    assert stored == {
+        "name": "badset.png",
+        "createdAt": "2026-01-01T00:00:00",
+        "likes": 1,
+        "liked_by": ["1.1.1.1"],
+        "object_url": None,
+    }
+
+
+def test_duplicate_voters_never_inflate_count(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "dupes.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 2,
+                "liked_by": ["a", "a"],
+            }
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    # One voter, not two, on both paths ...
+    assert main.list_images()[0]["likes"] == 1
+    out = main.like_image("dupes.png", _req("b"))
+    assert (out.likes, out.liked) == (2, True)
+
+    # ... and the stored doc is deduped.
+    stored = main.app.state.db.images.find_one({"name": "dupes.png"})
+    assert stored["likes"] == 2
+    assert sorted(stored["liked_by"]) == ["a", "b"]
+
+
+def test_migration_dedupes_voters(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "dupes.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 3,
+                "liked_by": ["a", "a", "b"],
+            }
+        ]
+    )
+
+    main._ensure_likes_fields()
+
+    doc = main.app.state.db.images.docs[0]
+    assert doc["likes"] == 2
+    assert doc["liked_by"] == ["a", "b"]
+
+
+def test_blank_voters_ignored(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "blanks.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 3,
+                "liked_by": ["", "   ", "a"],
+            }
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    assert main.list_images()[0]["likes"] == 1
+
+    main._ensure_likes_fields()
+    doc = main.app.state.db.images.docs[0]
+    assert doc["likes"] == 1
+    assert doc["liked_by"] == ["a"]
+
+
+def test_int_env_falls_back_on_empty_or_typo(monkeypatch, capsys):
+    monkeypatch.setenv("LIKE_RATE_LIMIT", "")
+    assert main._int_env("LIKE_RATE_LIMIT", 30) == 30
+    monkeypatch.setenv("LIKE_RATE_LIMIT", "30/min")
+    assert main._int_env("LIKE_RATE_LIMIT", 30) == 30
+    assert "WARNING" in capsys.readouterr().out
+    monkeypatch.setenv("LIKE_RATE_LIMIT", "45")
+    assert main._int_env("LIKE_RATE_LIMIT", 30) == 45
+
+
+def test_int_env_rejects_non_positive(monkeypatch, capsys):
+    monkeypatch.setenv("LIKE_RATE_LIMIT", "0")
+    assert main._int_env("LIKE_RATE_LIMIT", 30) == 30
+    monkeypatch.setenv("LIKE_RATE_WINDOW_S", "-5")
+    assert main._int_env("LIKE_RATE_WINDOW_S", 60) == 60
+    out = capsys.readouterr().out
+    assert out.count("WARNING") == 2
+
+
+def test_padded_voters_deduped_and_healed(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "padded.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 3,
+                "liked_by": ["a", " a", "a "],
+            }
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    assert main.list_images()[0]["likes"] == 1
+
+    main._ensure_likes_fields()
+    doc = main.app.state.db.images.docs[0]
+    assert doc["likes"] == 1
+    assert doc["liked_by"] == ["a"]
+
+    out = main.like_image("padded.png", _req("b"))
+    assert (out.likes, out.liked) == (2, True)
+
+
+def test_coincident_wrong_typed_likes_healed_on_noop(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "strone.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": "1",
+                "liked_by": ["a"],
+            },
+            {
+                "name": "floatzero.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 0.0,
+                "liked_by": [],
+            },
+        ]
+    )
+
+    out = main.unlike_image("strone.png", _req("zzz"))
+    assert (out.likes, out.liked) == (1, False)
+    stored = main.app.state.db.images.find_one({"name": "strone.png"})
+    assert stored["likes"] == 1 and isinstance(stored["likes"], int)
+
+    out = main.unlike_image("floatzero.png", _req("zzz"))
+    assert (out.likes, out.liked) == (0, False)
+    stored = main.app.state.db.images.find_one({"name": "floatzero.png"})
+    assert stored["likes"] == 0 and isinstance(stored["likes"], int)
+
+
+def test_invalid_proxy_cidr_warns_and_keeps_valid(capsys):
+    nets = main._parse_trusted_proxy_cidrs("10.0.0.0/33, 10.0.0.0/8")
+    assert nets == [ipaddress.ip_network("10.0.0.0/8")]
+    assert "10.0.0.0/33" in capsys.readouterr().out
+
+
+def test_redis_stuck_key_gets_ttl_and_recovers(healthy_state):
+    r = FakeRedisWindow()
+    main.app.state.redis = r
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    # Legacy key stuck without a TTL and over the limit: still 429 once ...
+    key = "likes:ratelimit:5.5.5.5"
+    r.vals[key] = 999
+    with pytest.raises(HTTPException) as exc:
+        main.like_image("a.png", _req("5.5.5.5"))
+    assert exc.value.status_code == 429
+    # ... but the TTL is repaired, so the caller is not stuck forever.
+    assert key in r.with_ttl
+
+    # Next window (as if the key expired): the action goes through.
+    r.vals[key] = 0
+    out = main.like_image("a.png", _req("5.5.5.5"))
+    assert (out.likes, out.liked) == (1, True)
+
+
+def test_inmemory_sweep_evicts_stale_callers(healthy_state):
+    main.app.state.redis = None
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+    main._like_rate_buckets["stale"] = [time.monotonic() - 1000]
+
+    main.like_image("a.png", _req("1.1.1.1"))
+
+    assert "stale" not in main._like_rate_buckets
