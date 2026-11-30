@@ -564,6 +564,70 @@ def test_int_env_falls_back_on_empty_or_typo(monkeypatch, capsys):
     assert main._int_env("LIKE_RATE_LIMIT", 30) == 45
 
 
+def test_int_env_rejects_non_positive(monkeypatch, capsys):
+    monkeypatch.setenv("LIKE_RATE_LIMIT", "0")
+    assert main._int_env("LIKE_RATE_LIMIT", 30) == 30
+    monkeypatch.setenv("LIKE_RATE_WINDOW_S", "-5")
+    assert main._int_env("LIKE_RATE_WINDOW_S", 60) == 60
+    out = capsys.readouterr().out
+    assert out.count("WARNING") == 2
+
+
+def test_padded_voters_deduped_and_healed(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "padded.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 3,
+                "liked_by": ["a", " a", "a "],
+            }
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    assert main.list_images()[0]["likes"] == 1
+
+    main._ensure_likes_fields()
+    doc = main.app.state.db.images.docs[0]
+    assert doc["likes"] == 1
+    assert doc["liked_by"] == ["a"]
+
+    out = main.like_image("padded.png", _req("b"))
+    assert (out.likes, out.liked) == (2, True)
+
+
+def test_coincident_wrong_typed_likes_healed_on_noop(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "strone.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": "1",
+                "liked_by": ["a"],
+            },
+            {
+                "name": "floatzero.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 0.0,
+                "liked_by": [],
+            },
+        ]
+    )
+
+    out = main.unlike_image("strone.png", _req("zzz"))
+    assert (out.likes, out.liked) == (1, False)
+    stored = main.app.state.db.images.find_one({"name": "strone.png"})
+    assert stored["likes"] == 1 and isinstance(stored["likes"], int)
+
+    out = main.unlike_image("floatzero.png", _req("zzz"))
+    assert (out.likes, out.liked) == (0, False)
+    stored = main.app.state.db.images.find_one({"name": "floatzero.png"})
+    assert stored["likes"] == 0 and isinstance(stored["likes"], int)
+
+
 def test_invalid_proxy_cidr_warns_and_keeps_valid(capsys):
     nets = main._parse_trusted_proxy_cidrs("10.0.0.0/33, 10.0.0.0/8")
     assert nets == [ipaddress.ip_network("10.0.0.0/8")]

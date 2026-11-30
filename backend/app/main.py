@@ -42,17 +42,22 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://:redispassword123@localhost:6379/0")
 # print(f"AWS S3 Config: {AWS_ACCESS_KEY_ID}, {AWS_REGION}, {AWS_S3_BUCKET}")
 
 # Likes rate limit: max state-changing like/unlike actions per caller per window.
-def _int_env(name: str, default: int) -> int:
+def _int_env(name: str, default: int, minimum: int = 1) -> int:
     """Bare-int env with a safe fallback: empty/missing/typo'd values warn
-    and use the default instead of crashing the import (and the boot)."""
+    and use the default instead of crashing the import (and the boot).
+    Values below `minimum` (e.g. 0/negative limit or window, which would
+    brick or silently disable limiting) also warn and fall back."""
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
     try:
-        return int(raw.strip())
+        value = int(raw.strip())
     except ValueError:
+        value = None
+    if value is None or value < minimum:
         print(f"WARNING: invalid {name}={raw!r}; using default {default}")
         return default
+    return value
 
 
 LIKE_RATE_LIMIT = _int_env("LIKE_RATE_LIMIT", 30)
@@ -212,8 +217,11 @@ def _voter_ids(value) -> list:
         return []
     voters = []
     for v in value:
-        if isinstance(v, str) and v.strip() and v not in voters:
-            voters.append(v)
+        # Strip padding: " a" must not count as distinct from "a", and a
+        # padded entry could otherwise never match a real caller id.
+        s = v.strip() if isinstance(v, str) else ""
+        if s and s not in voters:
+            voters.append(s)
     return voters
 
 
@@ -644,13 +652,20 @@ def _like_status(name: str, caller: str) -> LikeResponse:
         raise HTTPException(status_code=404, detail="Image not found")
     voters = _voter_ids(doc.get("liked_by"))
     true_count = len(voters)
+    likes_raw = doc.get("likes")
     try:
-        stored = None if isinstance(doc.get("likes"), bool) else int(
-            doc.get("likes", 0) or 0
-        )
+        stored = None if isinstance(likes_raw, bool) else int(likes_raw or 0)
     except (TypeError, ValueError):
         stored = None
-    if stored != true_count or doc.get("liked_by") != voters:
+    # Heal on value divergence OR unclean storage: a coincidentally equal
+    # wrong-typed value ("1", 1.0) would otherwise survive every no-op path
+    # and keep tripping direct-Mongo readers until a restart.
+    likes_clean = isinstance(likes_raw, int) and not isinstance(likes_raw, bool)
+    if (
+        not likes_clean
+        or stored != true_count
+        or doc.get("liked_by") != voters
+    ):
         # Heal count-vs-set divergence (legacy edits, torn writes, dupes,
         # or a wrong-typed value that would otherwise 500 on int()/$inc):
         # the canonical voter list is the source of truth, so every
