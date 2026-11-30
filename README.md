@@ -23,12 +23,15 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
 - `GET /images/file/{name}` streams the object bytes from MinIO only (404 when
   the object is missing).
 - `POST /images/{name}/like` / `POST /images/{name}/unlike` record an
-  idempotent like for the caller's IP (`liked_by` set + `likes` count in
+  idempotent like for the caller's IP (`liked_by` voter set + `likes` count in
   MongoDB, included in `GET /images`). No sign-in yet (see limitations), so
   callers behind the same NAT share one identity; behind a reverse proxy set
-  `TRUSTED_PROXY_CIDRS` so `X-Forwarded-For` is honored from your proxies
-  only. State-changing actions are rate-limited to 30/min per caller
-  (`LIKE_RATE_LIMIT` / `LIKE_RATE_WINDOW_S`); repeat no-ops are free.
+  `TRUSTED_PROXY_CIDRS` and make the proxy append (not pass through)
+  `X-Forwarded-For` — only the rightmost untrusted entry is honored.
+  State-changing actions are rate-limited to 30/min per caller
+  (`LIKE_RATE_LIMIT` / `LIKE_RATE_WINDOW_S`); repeat no-ops are free. The
+  limiter is Redis-backed: while Redis is down a per-process fallback applies
+  and the effective limit multiplies by worker count (degraded mode only).
 - `GET /health` pings all four backing services. Overall status is `degraded`
   (HTTP 503) whenever any service reports `error`; when every service is
   `healthy`/`unavailable`, Mongo decides between `healthy` and `degraded`.

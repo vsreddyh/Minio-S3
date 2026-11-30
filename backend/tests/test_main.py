@@ -339,8 +339,20 @@ def test_caller_identity_trusts_xff_only_from_trusted_proxy(monkeypatch):
     monkeypatch.setattr(
         main, "_TRUSTED_PROXY_NETS", [ipaddress.ip_network("10.0.0.0/8")]
     )
-    # Trusted proxy peer: leftmost XFF entry wins ...
+    # Trusted proxy peer: rightmost untrusted entry wins ...
     assert main._caller_identity(_req("10.1.2.3", xff="9.9.9.9")) == "9.9.9.9"
+    # ... a spoofed leftmost entry can't shadow the proxy-appended client IP.
+    assert (
+        main._caller_identity(_req("10.1.2.3", xff="9.9.9.9, 8.8.8.8"))
+        == "8.8.8.8"
+    )
+    # ... trusted hops inside the chain are skipped ...
+    assert (
+        main._caller_identity(_req("10.1.2.3", xff="7.7.7.7, 10.9.9.9"))
+        == "7.7.7.7"
+    )
+    # ... all-trusted chain falls back to the peer ...
+    assert main._caller_identity(_req("10.1.2.3", xff="10.9.9.9")) == "10.1.2.3"
     # ... untrusted peer: spoofed header ignored ...
     assert main._caller_identity(_req("1.1.1.1", xff="9.9.9.9")) == "1.1.1.1"
     # ... garbage XFF from a trusted proxy falls back to the peer ...
@@ -443,6 +455,80 @@ def test_list_and_like_agree_on_corrupt_docs(healthy_state):
     stored = main.app.state.db.images.find_one({"name": "wrongtype.png"})
     assert stored["likes"] == 2
     assert sorted(stored["liked_by"]) == ["9.9.9.9", "a"]
+
+
+def test_corrupt_liked_by_reads_zero_on_both_paths(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "badset.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 3,
+                "liked_by": "oops",
+            }
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    assert main.list_images()[0]["likes"] == 0
+
+    out = main.like_image("badset.png", _req("1.1.1.1"))
+    assert (out.likes, out.liked) == (1, True)
+    stored = main.app.state.db.images.find_one({"name": "badset.png"})
+    assert stored == {
+        "name": "badset.png",
+        "createdAt": "2026-01-01T00:00:00",
+        "likes": 1,
+        "liked_by": ["1.1.1.1"],
+        "object_url": None,
+    }
+
+
+def test_duplicate_voters_never_inflate_count(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "dupes.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 2,
+                "liked_by": ["a", "a"],
+            }
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    # One voter, not two, on both paths ...
+    assert main.list_images()[0]["likes"] == 1
+    out = main.like_image("dupes.png", _req("b"))
+    assert (out.likes, out.liked) == (2, True)
+
+    # ... and the stored doc is deduped.
+    stored = main.app.state.db.images.find_one({"name": "dupes.png"})
+    assert stored["likes"] == 2
+    assert sorted(stored["liked_by"]) == ["a", "b"]
+
+
+def test_migration_dedupes_voters(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "dupes.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 3,
+                "liked_by": ["a", "a", "b"],
+            }
+        ]
+    )
+
+    main._ensure_likes_fields()
+
+    doc = main.app.state.db.images.docs[0]
+    assert doc["likes"] == 2
+    assert doc["liked_by"] == ["a", "b"]
 
 
 def test_redis_stuck_key_gets_ttl_and_recovers(healthy_state):

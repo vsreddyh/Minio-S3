@@ -146,9 +146,9 @@ def _ensure_likes_fields() -> None:
     """Persisted reconcile for docs predating (or corrupted since) likes.
 
     Rewrites every doc whose `likes`/`liked_by` is missing, wrong-typed,
-    negative, or divergent from `len(liked_by)` so stored docs match what
-    the API returns and what direct-Mongo consumers (#11) read. Runs at
-    startup; failures are swallowed so a half-reachable Mongo never
+    negative, divergent, or holding duplicates/junk, so stored docs match
+    what the API returns and what direct-Mongo consumers (#11) read. Runs
+    at startup; failures are swallowed so a half-reachable Mongo never
     breaks boot. Small one-time pass over the image collection.
     """
     db = getattr(app.state, "db", None)
@@ -159,21 +159,19 @@ def _ensure_likes_fields() -> None:
     except Exception:
         return
     for d in docs:
-        liked_by = d.get("liked_by")
-        if not isinstance(liked_by, list):
-            liked_by = []
+        voters = _voter_ids(d.get("liked_by"))
         likes = d.get("likes")
         # bool is an int subclass; True/False are not valid counts.
         if (
             isinstance(likes, bool)
             or not isinstance(likes, int)
-            or likes != len(liked_by)
-            or not isinstance(d.get("liked_by"), list)
+            or likes != len(voters)
+            or d.get("liked_by") != voters
         ):
             try:
                 db.images.update_one(
                     {"name": d["name"]},
-                    {"$set": {"likes": len(liked_by), "liked_by": liked_by}},
+                    {"$set": {"likes": len(voters), "liked_by": voters}},
                 )
             except Exception:
                 pass
@@ -186,13 +184,32 @@ def shutdown_db_client():
         client.close()
 
 
+def _voter_ids(value) -> list:
+    """Canonical voter list: deduped strings, order-preserving.
+
+    `liked_by` is conceptually a set but stored as a list; legacy or
+    hand-edited docs may hold duplicates or junk. Every count in the API
+    derives from this, so duplicates can never inflate the signal and
+    junk entries can never 500 a membership test.
+    """
+    if not isinstance(value, list):
+        return []
+    voters = []
+    for v in value:
+        if isinstance(v, str) and v not in voters:
+            voters.append(v)
+    return voters
+
+
 def _caller_identity(request: Request) -> str:
     """Pre-auth per-caller id.
 
     Default: the direct peer IP. X-Forwarded-For is honored only when the
-    peer itself is a configured trusted proxy (TRUSTED_PROXY_CIDRS) and
-    the first entry parses as an IP — otherwise anyone could mint fresh
-    identities with a spoofed header. Behind NAT (or the "anonymous"
+    peer itself is a configured trusted proxy (TRUSTED_PROXY_CIDRS), and
+    then the rightmost untrusted entry wins: appending proxies put the
+    real client IP just left of the proxy chain, so a spoofed leftmost
+    entry can never be selected. Proxies must append (the default), not
+    blindly pass client headers through. Behind NAT (or the "anonymous"
     fallback) several humans can share one id: a known pre-auth
     limitation, fixed properly by sign-in (issue #14).
     """
@@ -201,38 +218,36 @@ def _caller_identity(request: Request) -> str:
     if peer == "anonymous":
         return peer
     try:
-        if not any(
+        peer_trusted = any(
             ipaddress.ip_address(peer) in net for net in _TRUSTED_PROXY_NETS
-        ):
-            return peer
+        )
     except ValueError:
+        return peer
+    if not peer_trusted:
         return peer
     forwarded = request.headers.get("x-forwarded-for") if request else None
     if forwarded:
-        first = forwarded.split(",")[0].strip()
-        try:
-            return str(ipaddress.ip_address(first))
-        except ValueError:
-            pass
+        chain = [p.strip() for p in forwarded.split(",") if p.strip()]
+        for raw in reversed(chain):
+            try:
+                ip = ipaddress.ip_address(raw)
+            except ValueError:
+                continue
+            if not any(ip in net for net in _TRUSTED_PROXY_NETS):
+                return str(ip)
     return peer
 
 
 def _display_likes(doc: dict) -> int:
     """Likes count safe to return: never 500s, never negative.
 
-    `liked_by` is the source of truth, so a stored `likes` that is
-    missing, wrong-typed, negative, or divergent is displayed as the set
-    size — exactly what the like/unlike endpoints return after their
-    reconcile. GET stays side-effect-free; persistence of the heal
-    happens at startup and on write paths.
+    Derived from the canonical voter list, so GET returns exactly what
+    the like/unlike endpoints return after their reconcile — including
+    for corrupt shapes (non-list `liked_by` reads as 0 on both paths).
+    GET stays side-effect-free; persistence of the heal happens at
+    startup and on write paths.
     """
-    liked_by = doc.get("liked_by")
-    if isinstance(liked_by, list):
-        return len(liked_by)
-    try:
-        return max(int(doc.get("likes", 0) or 0), 0)
-    except (TypeError, ValueError):
-        return 0
+    return len(_voter_ids(doc.get("liked_by")))
 
 
 def _check_like_rate_limit(caller: str) -> None:
@@ -599,11 +614,9 @@ def _apply_like_update(name: str, caller: str, like: bool) -> None:
     doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
-    liked_by = doc.get("liked_by")
-    if not isinstance(liked_by, list):
-        liked_by = []
+    voters = _voter_ids(doc.get("liked_by"))
     app.state.db.images.update_one(
-        {"name": name}, {"$set": {"likes": len(liked_by), "liked_by": liked_by}}
+        {"name": name}, {"$set": {"likes": len(voters), "liked_by": voters}}
     )
     app.state.db.images.update_one(filt, update)
 
@@ -613,29 +626,27 @@ def _like_status(name: str, caller: str) -> LikeResponse:
     if doc is None:
         # Deleted between the existence check and this read.
         raise HTTPException(status_code=404, detail="Image not found")
-    liked_by = doc.get("liked_by")
-    if not isinstance(liked_by, list):
-        liked_by = []
-    true_count = len(liked_by)
+    voters = _voter_ids(doc.get("liked_by"))
+    true_count = len(voters)
     try:
         stored = None if isinstance(doc.get("likes"), bool) else int(
             doc.get("likes", 0) or 0
         )
     except (TypeError, ValueError):
         stored = None
-    if stored != true_count or not isinstance(doc.get("liked_by"), list):
-        # Heal count-vs-set divergence (legacy edits, torn writes, or a
-        # wrong-typed value that would otherwise 500 on int()/$inc):
-        # liked_by is the source of truth, so every like/unlike call
-        # converges the stored doc instead of drifting further.
+    if stored != true_count or doc.get("liked_by") != voters:
+        # Heal count-vs-set divergence (legacy edits, torn writes, dupes,
+        # or a wrong-typed value that would otherwise 500 on int()/$inc):
+        # the canonical voter list is the source of truth, so every
+        # like/unlike call converges the stored doc instead of drifting.
         try:
             app.state.db.images.update_one(
                 {"name": name},
-                {"$set": {"likes": true_count, "liked_by": liked_by}},
+                {"$set": {"likes": true_count, "liked_by": voters}},
             )
         except Exception:
             pass
-    return LikeResponse(name=name, likes=true_count, liked=caller in liked_by)
+    return LikeResponse(name=name, likes=true_count, liked=caller in voters)
 
 
 @app.post("/images/{name}/like", response_model=LikeResponse)
@@ -647,8 +658,7 @@ def like_image(name: str, request: Request):
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
     caller = _caller_identity(request)
-    liked_by = doc.get("liked_by")
-    if isinstance(liked_by, list) and caller in liked_by:
+    if caller in _voter_ids(doc.get("liked_by")):
         return _like_status(name, caller)  # no-op: consumes no quota
     _check_like_rate_limit(caller)
     # Atomic: only increment when this caller hasn't liked yet. Also backfills
@@ -666,8 +676,7 @@ def unlike_image(name: str, request: Request):
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
     caller = _caller_identity(request)
-    liked_by = doc.get("liked_by")
-    if not isinstance(liked_by, list) or caller not in liked_by:
+    if caller not in _voter_ids(doc.get("liked_by")):
         # Absent (or corrupt, which _like_status heals) membership: nothing
         # to remove and no quota consumed.
         return _like_status(name, caller)
