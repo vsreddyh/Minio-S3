@@ -2624,3 +2624,63 @@ def test_upload_race_orphan_persistent_failure_is_error(healthy_state, capsys):
     out = _upload_bytes(jpg)
     assert out["name"] == "winner.jpg"
     assert "ERROR" in capsys.readouterr().out
+
+
+def test_upload_regenerates_variant_for_variant_less_doc(healthy_state):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((64, 48))
+    digest = hashlib.sha256(jpg).hexdigest()
+    doc = {
+        "name": "canon.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": None,
+        "likes": 2,
+        "liked_by": ["carol"],
+        "views": 5,
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+    store = FakeMinioUpload()
+    store.buckets.setdefault("newbucket", {})["canon.jpg"] = jpg
+    main.app.state.minio_client = store
+
+    out = _upload_bytes(jpg, filename="other-name.jpg")
+    assert out["name"] == "canon.jpg"
+    stored = main.app.state.db.images.docs[0]
+    # Engagement untouched, variant regenerated in place.
+    assert stored["likes"] == 2
+    assert stored["liked_by"] == ["carol"]
+    assert stored["views"] == 5
+    assert stored["variant"] == "canon.webp"
+    assert stored["variant_bytes"] > 0
+    assert len(store.buckets["newbucket"]["canon.webp"]) == stored["variant_bytes"]
+    assert "canon.jpg" in store.buckets["newbucket"]
+
+
+def test_upload_regen_refreshes_stale_s3_variant(healthy_state):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((64, 48))
+    digest = hashlib.sha256(jpg).hexdigest()
+    doc = {
+        "name": "canon.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": None,
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+    store = FakeMinioUpload()
+    store.buckets.setdefault("newbucket", {})["canon.jpg"] = jpg
+    main.app.state.minio_client = store
+    main.app.state.s3_client = StoringFakeS3({"canon.webp": b"stale-variant"})
+
+    out = _upload_bytes(jpg, filename="other-name.jpg")
+    assert out["name"] == "canon.jpg"
+    fresh = store.buckets["newbucket"]["canon.webp"]
+    assert main.app.state.s3_client.files["canon.webp"] == fresh
+    assert fresh != b"stale-variant"

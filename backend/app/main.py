@@ -1230,6 +1230,48 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
                 except Exception:
                     pass
             if not heal_variant:
+                if not (isinstance(existing.get("variant"), str) and existing.get("variant")):
+                    # Variant-less doc: a fresh transcode may now yield a
+                    # variant (quality change, Pillow upgrade). Regenerate
+                    # in place so the doc does not stay variant-less
+                    # forever; engagement history untouched.
+                    try:
+                        fresh = await asyncio.to_thread(variants.make_webp_variant, body)
+                    except Exception as e:
+                        print(f"WARNING: variant regen transcode failed for {existing['name']!r}: {e}")
+                        fresh = None
+                    fresh_info = variants.select_variant(existing["name"], body, fresh)
+                    if fresh_info["variant"]:
+                        try:
+                            minio_client.put_object(
+                                MINIO_BUCKET,
+                                fresh_info["variant"],
+                                data=io.BytesIO(fresh),
+                                length=len(fresh),
+                                content_type="image/webp",
+                            )
+                        except Exception as e:
+                            print(f"WARNING: variant regen upload failed for {existing['name']!r}: {e}")
+                        else:
+                            _s3_refresh_variant_best_effort(
+                                fresh_info["variant"], fresh,
+                                f"regen for {existing['name']!r}")
+                            try:
+                                app.state.db.images.update_one(
+                                    {"name": existing["name"]},
+                                    {"$set": {
+                                        "variant": fresh_info["variant"],
+                                        "variant_bytes": fresh_info["variant_bytes"],
+                                        "original_bytes": fresh_info["original_bytes"],
+                                        "bytes_saved": fresh_info["bytes_saved"],
+                                    }},
+                                )
+                            except Exception as e:
+                                print(f"WARNING: variant regen metadata update failed for {existing['name']!r}: {e}")
+                                try:
+                                    minio_client.remove_object(MINIO_BUCKET, fresh_info["variant"])
+                                except Exception:
+                                    pass
                 created = existing.get("createdAt")
                 return {
                     "name": existing["name"],

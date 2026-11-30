@@ -5,14 +5,15 @@ Usage (inside the backend container, which already carries the env):
     python3 -m app.sha256_backfill [--prune-missing]
 
 Walks image docs missing ``original_sha256``, streams each object from
-MinIO, and stores its SHA-256. Objects gone from MinIO cannot be hashed:
-by default they are left unhashed (and reported), since a later
-re-upload cannot match them to anything. Pass ``--prune-missing`` to
-delete those dead docs instead — but only after verifying no copy
-survives anywhere reachable: the original is checked in MinIO *and* S3
-(S3-only originals are always kept), the claimed variant is checked in
-both stores too and any surviving S3 variant is deleted verified before
-the doc is pruned, so no "<stem>.webp" orphan is left behind.
+MinIO (falling back to S3, so S3-only copies are hashed and converge
+instead of lingering hashless), and stores its SHA-256. Objects gone
+from every reachable store cannot be hashed: by default they are left
+unhashed (and reported), since a later re-upload cannot match them to
+anything. Pass ``--prune-missing`` to delete those dead docs instead —
+but only after verifying the claimed variant survives nowhere reachable
+(MinIO *and* S3 are both checked); any surviving S3 variant is deleted
+verified before the doc is pruned, so no "<stem>.webp" orphan is left
+behind. S3-only originals are hashed and kept, never pruned.
 
 Identical bytes under two docs are converged, not duplicated: both sides'
 bytes are hashed and compared before anything is deleted, so a shared
@@ -22,7 +23,11 @@ the earliest-created doc as keeper and absorb the other's engagement
 (canonical voter set, summed views, most-recent last_viewed_at,
 earliest createdAt, higher score/tier carried forward); the duplicate
 doc is deleted along with its unreferenced MinIO objects (and S3 copies
-when reachable). Keeper choice is by earliest createdAt (not find()
+when reachable). A variant-less keeper adopts the loser's variant bytes
+under its own derived name instead of dropping the capability. Docs
+whose recorded keeper vanished out-of-band get their orphaned objects
+deleted verified before the digest is handed over. Keeper choice is by
+earliest createdAt (not find()
 order), so repeated runs converge identically — except a dead keeper
 never absorbs a live duplicate: when the keeper's bytes are provably
 gone everywhere while the duplicate's survive, the live duplicate
@@ -37,10 +42,12 @@ unique upload index.
 """
 
 import hashlib
+import io
 import os
 import sys
 
 from app.main import _display_views, _voter_ids
+from app.variants import variant_name
 
 _MISSING_S3_CODES = ("NoSuchKey", "NoSuchBucket", "NoSuchObject", "NotFound", "404")
 
@@ -79,10 +86,10 @@ def _minio_missing(err) -> bool:
     return getattr(err, "code", None) in _MISSING_S3_CODES
 
 
-def _read_digest(minio_client, minio_bucket, s3_client, s3_bucket, name):
-    """Hash an object's bytes for merge verification: MinIO first, S3 fallback.
+def _read_bytes(minio_client, minio_bucket, s3_client, s3_bucket, name):
+    """Fetch an object's bytes: MinIO first, S3 fallback.
 
-    Returns (digest, status) with status ok/missing/unknown. missing means
+    Returns (data, status) with status ok/missing/unknown. missing means
     provably absent from every reachable store; unknown covers outages,
     denials, and an unverifiable S3 side (no usable client). Never raises.
     """
@@ -90,7 +97,7 @@ def _read_digest(minio_client, minio_bucket, s3_client, s3_bucket, name):
     try:
         obj = minio_client.get_object(minio_bucket, name)
         try:
-            return hashlib.sha256(obj.read()).hexdigest(), "ok"
+            return obj.read(), "ok"
         finally:
             try:
                 obj.close()
@@ -107,12 +114,24 @@ def _read_digest(minio_client, minio_bucket, s3_client, s3_bucket, name):
             data = body.read() if body is not None and hasattr(body, "read") else None
             if data is None:
                 return None, "unknown"
-            return hashlib.sha256(data).hexdigest(), "ok"
+            return data, "ok"
         except Exception as e:
             if _s3_error_code(e) in _MISSING_S3_CODES:
                 return (None, "unknown") if minio_unknown else (None, "missing")
             return None, "unknown"
     return (None, "unknown")
+
+
+def _read_digest(minio_client, minio_bucket, s3_client, s3_bucket, name):
+    """Hash an object's bytes for verification/hashing: MinIO first, S3 fallback.
+
+    Returns (digest, status); see _read_bytes. S3-only copies hash from S3
+    so their docs converge instead of lingering hashless. Never raises.
+    """
+    data, status = _read_bytes(minio_client, minio_bucket, s3_client, s3_bucket, name)
+    if status != "ok" or data is None:
+        return None, status
+    return hashlib.sha256(data).hexdigest(), "ok"
 
 
 def _resolve_duplicate(db, digest, keeper_name, dup_name, dup_digest, dup_status,
@@ -288,6 +307,95 @@ def _s3_delete_verified(s3_client, bucket, name, stats, context):
     return False
 
 
+def _read_adoptable_variant(minio_client, minio_bucket, s3_client, s3_bucket,
+                            keeper_name, dup_variant_key):
+    """Read a loser's variant bytes for keeper adoption. Best-effort.
+
+    Returns (data, keeper_variant) with data None when there is nothing
+    (or nothing reachable) to preserve. Never raises.
+    """
+    if not keeper_name or not dup_variant_key:
+        return None, None
+    keeper_variant = variant_name(keeper_name)
+    if not keeper_variant or keeper_variant == keeper_name:
+        return None, None
+    try:
+        data, status = _read_bytes(
+            minio_client, minio_bucket, s3_client, s3_bucket, dup_variant_key)
+    except Exception:
+        return None, None
+    if status != "ok" or not data:
+        return None, None
+    return data, keeper_variant
+
+
+def _store_adopted_variant(minio_client, minio_bucket, s3_client, s3_bucket,
+                           keeper_name, keeper_variant, data, dup, stats):
+    """Store pre-read variant bytes under the keeper's derived name.
+
+    Drops a stale S3 copy first so tiering recopies fresh bytes (the
+    window serves MinIO); the put itself is MinIO-only, tiering handles
+    S3. Returns the variant field dict on success, None otherwise. Never
+    raises; a failed adoption leaves the keeper variant-less while the
+    merge itself still proceeds.
+    """
+    if s3_client is None or not s3_bucket:
+        return None
+    if not _s3_delete_verified(s3_client, s3_bucket, keeper_variant,
+                               stats, f"variant adoption for {keeper_name!r}"):
+        return None
+    try:
+        minio_client.put_object(minio_bucket, keeper_variant,
+                                data=io.BytesIO(data), length=len(data),
+                                content_type="image/webp")
+    except Exception as e:
+        print(f"WARNING: variant adoption upload failed for {keeper_variant!r}: {e}")
+        return None
+    dup_orig = dup.get("original_bytes")
+    orig = (dup_orig if isinstance(dup_orig, int)
+            and not isinstance(dup_orig, bool)
+            and dup_orig >= len(data)
+            else len(data))
+    return {
+        "variant": keeper_variant,
+        "variant_bytes": len(data),
+        "original_bytes": orig,
+        "bytes_saved": max(orig - len(data), 0),
+    }
+
+
+def _cleanup_ghost_keys(ghost_name, minio_client, minio_bucket,
+                        s3_client, s3_bucket, stats):
+    """Delete an out-of-band-deleted doc's orphaned objects. Verified.
+
+    The doc is gone but its original and derived variant may survive in
+    the stores with no doc left to revisit them. Deletes are verified in
+    MinIO always and in S3 when reachable; without an S3 client possible
+    stale S3 copies are flagged deferred. Returns True only when
+    everything reachable is confirmed gone. Never raises.
+    """
+    keys = [ghost_name]
+    derived = variant_name(ghost_name)
+    if derived and derived != ghost_name:
+        keys.append(derived)
+    clean = True
+    for key in keys:
+        if not _minio_delete_verified(minio_client, minio_bucket, key,
+                                      stats, f"ghost cleanup of {ghost_name!r}"):
+            clean = False
+    if s3_client is not None and s3_bucket:
+        for key in keys:
+            if not _s3_delete_verified(s3_client, s3_bucket, key,
+                                       stats, f"ghost cleanup of {ghost_name!r}"):
+                clean = False
+    else:
+        print(f"WARNING: ghost doc {ghost_name!r} is gone; possible stale S3 "
+              f"copies are unverifiable without an S3 client")
+        stats["skipped"] += 1
+        clean = False
+    return clean
+
+
 def _merge_into_keeper(db, keeper_name, dup, minio_client, minio_bucket,
                        s3_client, s3_bucket, stats):
     """Fold a duplicate doc's engagement into the keeper and delete the
@@ -299,6 +407,15 @@ def _merge_into_keeper(db, keeper_name, dup, minio_client, minio_bucket,
         return False
     dup_name = dup.get("name")
     dup_keys = [k for k in [dup_name, _doc_variant(dup)] if k]
+
+    # Variant adoption: a variant-less keeper would otherwise lose the
+    # loser's servable variant (deleted below) with no regeneration path
+    # on the upload hit path. Read the loser's bytes before deleting.
+    adopt_data, adopt_key = (None, None)
+    if not _doc_variant(keeper) and _doc_variant(dup):
+        adopt_data, adopt_key = _read_adoptable_variant(
+            minio_client, minio_bucket, s3_client, s3_bucket,
+            keeper_name, _doc_variant(dup))
 
     # Without a usable S3 client, absence of S3 copies is unprovable
     # (stale copies from a credentialed period survive with a cold tier),
@@ -319,6 +436,17 @@ def _merge_into_keeper(db, keeper_name, dup, minio_client, minio_bucket,
             if not _s3_delete_verified(s3_client, s3_bucket, key, stats, f"merge of {dup_name!r}"):
                 return False
 
+    # Variant adoption: a variant-less keeper would otherwise lose the
+    # loser's servable variant (deleted above) with no regeneration path
+    # on the upload hit path. Preserve it under the keeper's derived name
+    # in MinIO (tiering recopies to S3 on promotion); a failure here only
+    # leaves the keeper variant-less, it never aborts the merge.
+    adopted = None
+    if adopt_data and adopt_key:
+        adopted = _store_adopted_variant(
+            minio_client, minio_bucket, s3_client, s3_bucket,
+            keeper_name, adopt_key, adopt_data, dup, stats)
+
     def _as_list(value):
         return value if isinstance(value, list) else []
 
@@ -328,9 +456,8 @@ def _merge_into_keeper(db, keeper_name, dup, minio_client, minio_bucket,
     # upload keeps gallery order), most recent last_viewed_at wins so the
     # next tiering run scores decay correctly. Score/tier ride with the
     # higher score so a hot duplicate does not demote in the window before
-    # the worker recomputes. Variant stays with the keeper (earliest doc):
-    # adopting the loser's "<stem>.webp" would reference bytes just deleted
-    # above, so a variant-less keeper stays variant-less (regenerable).
+    # the worker recomputes. Variant fields ride along when adoption above
+    # preserved the loser's bytes under the keeper's derived name.
     keeper_dt = _parse_dt(keeper.get("createdAt"))
     dup_dt = _parse_dt(dup.get("createdAt"))
     if keeper_dt is not None and dup_dt is not None:
@@ -356,17 +483,20 @@ def _merge_into_keeper(db, keeper_name, dup, minio_client, minio_bucket,
         score = keeper_score
         tier = keeper.get("tier") if keeper.get("tier") in ("hot", "s3", "cold") else "cold"
     try:
+        merged_set = {
+            "liked_by": voters,
+            "likes": len(voters),
+            "views": max(views, 0),
+            "createdAt": created,
+            "last_viewed_at": viewed,
+            "score": score,
+            "tier": tier,
+        }
+        if adopted is not None:
+            merged_set.update(adopted)
         db.images.update_one(
             {"name": keeper_name},
-            {"$set": {
-                "liked_by": voters,
-                "likes": len(voters),
-                "views": max(views, 0),
-                "createdAt": created,
-                "last_viewed_at": viewed,
-                "score": score,
-                "tier": tier,
-            }},
+            {"$set": merged_set},
         )
     except Exception as e:
         print(f"ERROR: could not merge engagement into {keeper_name!r}: {e}")
@@ -403,7 +533,6 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
         "missing_objects": 0,
         "merged": 0,
         "pruned": 0,
-        "s3_only": 0,
         "skipped": 0,
         "errors": 0,
     }
@@ -448,8 +577,16 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
                     db, claimed, keeper, name, dup_digest, dup_status,
                     minio_client, minio_bucket, s3_client, s3_bucket, stats)
                 if action == "ghost":
-                    seen[claimed] = name
-                    stats["already"] += 1
+                    # The recorded keeper doc is gone out-of-band, but its
+                    # objects may survive with no doc left to revisit them:
+                    # delete them verified before handing the digest over.
+                    # A failed cleanup keeps the ghost as keeper so the
+                    # next run retries instead of leaking with a clean
+                    # report (failures already counted errors above).
+                    if _cleanup_ghost_keys(keeper, minio_client, minio_bucket,
+                                           s3_client, s3_bucket, stats):
+                        seen[claimed] = name
+                        stats["already"] += 1
                     continue
                 if action == "skip":
                     continue
@@ -472,44 +609,33 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
             seen.setdefault(d["original_sha256"], name)
             stats["already"] += 1
             continue
-        try:
-            obj = minio_client.get_object(minio_bucket, name)
-            try:
-                digest = hashlib.sha256(obj.read()).hexdigest()
-            finally:
-                try:
-                    obj.close()
-                    obj.release_conn()
-                except Exception:
-                    pass
-        except Exception as e:
-            if not _minio_missing(e):
-                # Outage or denial, not absence: keep the doc and retry later.
-                print(f"WARNING: cannot verify object for {name!r}: {e}; keeping doc")
-                stats["missing_objects"] += 1
-                continue
-            # Object provably absent from MinIO. Only prune when no copy
-            # survives anywhere reachable: S3 original present means the doc
-            # is still servable (S3-only survivor, kept); S3 variant present
-            # means deleting the doc would orphan "<stem>.webp" forever, so
-            # the variant is deleted verified first and only then is the doc
+        # Hash from MinIO, falling back to S3: an S3-only copy still
+        # identifies the bytes, so its doc is hashed and converges like any
+        # other instead of lingering hashless while duplicates pile up.
+        digest, read_status = _read_digest(
+            minio_client, minio_bucket, s3_client, s3_bucket, name)
+        if read_status == "unknown":
+            # Outage, denial, or an unverifiable S3 side: keep the doc and
+            # retry later (deferred prune work counts as skipped).
+            print(f"WARNING: cannot verify object for {name!r}; keeping doc")
+            stats["skipped" if prune_missing else "missing_objects"] += 1
+            continue
+        if read_status == "missing" or digest is None:
+            # Provably absent from every reachable store. Only prune when
+            # the claimed variant cannot survive anywhere reachable
+            # either: a surviving S3 variant would orphan on doc delete,
+            # so it is deleted verified first and only then is the doc
             # pruned. Unknown S3 states always keep the doc.
             variant = _doc_variant(d)
             variant_key = variant if variant and variant != name else None
             if s3_client is not None and s3_bucket:
-                s3_orig = _check_s3(s3_client, s3_bucket, name)
                 s3_var = _check_s3(s3_client, s3_bucket, variant_key) if variant_key else False
             else:
-                # No usable S3 client: unknown (see _read_digest). Never
-                # assume absent: stale copies from a credentialed period
-                # survive with a cold tier and no configured creds.
-                s3_orig = None
+                # No usable S3 client: unknown. Never assume absent: stale
+                # copies from a credentialed period survive with a cold
+                # tier and no configured creds.
                 s3_var = None
-            if s3_orig is True:
-                print(f"INFO: {name!r} is S3-only; keeping doc (leaving hash unset)")
-                stats["s3_only"] += 1
-                continue
-            if s3_orig is None or s3_var is None:
+            if s3_var is None:
                 print(f"WARNING: cannot verify S3 state for {name!r}; keeping doc")
                 stats["skipped" if prune_missing else "missing_objects"] += 1
                 continue
@@ -550,7 +676,11 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
             if action == "skip":
                 continue
             if action == "ghost":
-                seen[digest] = name
+                if _cleanup_ghost_keys(keeper, minio_client, minio_bucket,
+                                       s3_client, s3_bucket, stats):
+                    seen[digest] = name
+                else:
+                    continue
             elif action == "mismatch":
                 # Keeper mislabeled (d is true by construction): fix the
                 # keeper, then store d's hash normally below.
