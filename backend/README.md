@@ -30,14 +30,17 @@ Configuration is read from the environment (see `../.env.example`):
 `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_S3_BUCKET`, `REDIS_URL`
 (or legacy `REDIS_HOST`/`REDIS_PORT`/`REDIS_PASSWORD`, and
 `AWS_DEFAULT_REGION` as the region fallback),
-`LIKE_RATE_LIMIT`, `LIKE_RATE_WINDOW_S`, `TRUSTED_PROXY_CIDRS`,
+`LIKE_RATE_LIMIT`, `LIKE_RATE_WINDOW_S` (per-user like quota),
+`TRUSTED_PROXY_CIDRS` (views cooldown identity only),
 `VIEW_COOLDOWN_S`,
 `TIER_W_LIKES`, `TIER_W_VIEWS`, `TIER_HALFLIFE_DAYS`, `TIER_PROMOTE`,
 `TIER_DEMOTE` (score = `likes*W_L + views*W_V` with halflife decay;
 `hot` at/above promote, `cold` below demote — the S3 copy is dropped only
 when a MinIO copy exists, an S3-only last copy below promote stays `s3` —
 `s3` keeps a copy in between),
-`WEBP_QUALITY` (WebP variant quality, 1-100, default 80).
+`WEBP_QUALITY` (WebP variant quality, 1-100, default 80),
+`JWT_SECRET` (HS256 secret; generated per boot with a warning when unset —
+set it so tokens survive restarts), `JWT_EXPIRY_HOURS` (default 720).
 
 ## Tests
 

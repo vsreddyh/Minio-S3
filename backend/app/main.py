@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from pymongo import MongoClient
-from pymongo.errors import ServerSelectionTimeoutError
+from pymongo.errors import DuplicateKeyError, ServerSelectionTimeoutError
 from minio import Minio
 from minio.error import S3Error
 from fastapi import UploadFile, File, Form, status
@@ -26,6 +26,8 @@ import redis
 from .schemas import Image, ImageOut, LikeResponse, ViewResponse
 from .tiering import _aws_region, _redis_url
 from . import variants
+from . import auth
+from .schemas import RegisterIn, LoginIn, TokenOut
 
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://admin:password123@localhost:27017")
@@ -173,6 +175,7 @@ def startup_db_client():
     _ensure_views_fields()
     _ensure_tiering_fields()
     _ensure_variant_fields()
+    auth.ensure_user_index(getattr(app.state, "db", None))
 
 
 def _ensure_variant_fields() -> None:
@@ -357,8 +360,9 @@ def _caller_identity(request: Request) -> str:
     real client IP just left of the proxy chain, so a spoofed leftmost
     entry can never be selected. Proxies must append (the default), not
     blindly pass client headers through. Behind NAT (or the "anonymous"
-    fallback) several humans can share one id: a known pre-auth
-    limitation, fixed properly by sign-in (issue #14).
+    fallback) several humans can share one id. This identity now feeds
+    the anonymous view cooldown only; likes are per signed-in user (#14),
+    so proxy tuning here must not be read as like-identity tuning.
     """
     client = getattr(request, "client", None) if request else None
     peer = getattr(client, "host", None) or "anonymous"
@@ -1079,6 +1083,19 @@ def record_view(name: str, request: Request):
     return ViewResponse(name=name, views=_display_views(updated))
 
 
+def _read_doc_or_503(name: str):
+    """find_one that maps driver errors to 503 (half-reachable Mongo).
+
+    Like/register/login/listings all report DB trouble as 503, never 5xx;
+    callers keep the 404-on-missing check themselves.
+    """
+    try:
+        return app.state.db.images.find_one({"name": name}, {"_id": 0})
+    except Exception as e:
+        print(f"image read failed for {name!r}: {e}")
+        raise HTTPException(status_code=503, detail="Database not available")
+
+
 def _apply_like_update(name: str, caller: str, like: bool) -> None:
     """Conditional like/unlike write, tolerating hand-corrupted docs.
 
@@ -1100,18 +1117,24 @@ def _apply_like_update(name: str, caller: str, like: bool) -> None:
         return
     except Exception:
         pass
-    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
+    doc = _read_doc_or_503(name)
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
     voters = _voter_ids(doc.get("liked_by"))
-    app.state.db.images.update_one(
-        {"name": name}, {"$set": {"likes": len(voters), "liked_by": voters}}
-    )
-    app.state.db.images.update_one(filt, update)
+    try:
+        app.state.db.images.update_one(
+            {"name": name}, {"$set": {"likes": len(voters), "liked_by": voters}}
+        )
+        app.state.db.images.update_one(filt, update)
+    except Exception as e:
+        # Reads work but writes don't (half-reachable Mongo): 503 like
+        # every other DB failure on this API, never 5xx.
+        print(f"like write failed for {name!r}: {e}")
+        raise HTTPException(status_code=503, detail="Database not available")
 
 
 def _like_status(name: str, caller: str) -> LikeResponse:
-    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
+    doc = _read_doc_or_503(name)
     if doc is None:
         # Deleted between the existence check and this read.
         raise HTTPException(status_code=404, detail="Image not found")
@@ -1147,16 +1170,16 @@ def _like_status(name: str, caller: str) -> LikeResponse:
 
 @app.post("/images/{name}/like", response_model=LikeResponse)
 def like_image(name: str, request: Request):
-    """Idempotently like an image as the caller. Double-like doesn't double-count."""
+    """Idempotently like an image as the signed-in user. Double-like doesn't double-count."""
     if app.state.db is None:
         raise HTTPException(status_code=503, detail="Database not available")
-    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
+    caller = auth.require_user(request)
+    doc = _read_doc_or_503(name)
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
-    caller = _caller_identity(request)
     if caller in _voter_ids(doc.get("liked_by")):
         return _like_status(name, caller)  # no-op: consumes no quota
-    _check_like_rate_limit(caller)
+    _check_like_rate_limit(f"user:{caller}")
     # Atomic: only increment when this caller hasn't liked yet. Also backfills
     # pre-likes docs (missing liked_by/likes) via $addToSet/$inc.
     _apply_like_update(name, caller, like=True)
@@ -1165,17 +1188,75 @@ def like_image(name: str, request: Request):
 
 @app.post("/images/{name}/unlike", response_model=LikeResponse)
 def unlike_image(name: str, request: Request):
-    """Idempotently remove the caller's like. Unliking twice stays at one decrement."""
+    """Idempotently remove the signed-in user's like. Unliking twice stays at one decrement."""
     if app.state.db is None:
         raise HTTPException(status_code=503, detail="Database not available")
-    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
+    caller = auth.require_user(request)
+    doc = _read_doc_or_503(name)
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
-    caller = _caller_identity(request)
     if caller not in _voter_ids(doc.get("liked_by")):
         # Absent (or corrupt, which _like_status heals) membership: nothing
         # to remove and no quota consumed.
         return _like_status(name, caller)
-    _check_like_rate_limit(caller)
+    _check_like_rate_limit(f"user:{caller}")
     _apply_like_update(name, caller, like=False)
     return _like_status(name, caller)
+
+
+@app.post("/auth/register", response_model=TokenOut, status_code=201)
+def register_user(body: RegisterIn):
+    """Create an account and return a bearer token (auto sign-in)."""
+    if app.state.db is None:
+        raise HTTPException(status_code=503, detail="Database not available")
+    if auth.is_reserved_username(body.username):
+        raise HTTPException(
+            status_code=400, detail="Username is reserved, pick another one"
+        )
+    # Retry the unique index lazily: Mongo may have been down at boot.
+    # Without the constraint, concurrent same-username inserts could both
+    # succeed and break the 409 contract — refuse instead.
+    if not auth.ensure_user_index(app.state.db):
+        raise HTTPException(status_code=503, detail="Database not available")
+    try:
+        existing = app.state.db.users.find_one({"username": body.username})
+    except Exception as e:
+        print(f"user lookup failed for {body.username!r}: {e}")
+        raise HTTPException(status_code=503, detail="Database not available")
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="Username is taken")
+    try:
+        app.state.db.users.insert_one(
+            {
+                "username": body.username,
+                "password_hash": auth.hash_password(body.password),
+                "createdAt": datetime.utcnow(),
+            }
+        )
+    except DuplicateKeyError:
+        # Lost a same-username race on the unique index.
+        raise HTTPException(status_code=409, detail="Username is taken")
+    except Exception as e:
+        print(f"user insert failed for {body.username!r}: {e}")
+        raise HTTPException(status_code=503, detail="Database not available")
+    return TokenOut(username=body.username, token=auth.create_token(body.username))
+
+
+@app.post("/auth/login", response_model=TokenOut)
+def login_user(body: LoginIn):
+    """Exchange username + password for a bearer token."""
+    if app.state.db is None:
+        raise HTTPException(status_code=503, detail="Database not available")
+    try:
+        doc = app.state.db.users.find_one({"username": body.username})
+    except Exception as e:
+        print(f"user lookup failed for {body.username!r}: {e}")
+        raise HTTPException(status_code=503, detail="Database not available")
+    if (
+        doc is None
+        or auth.is_reserved_username(doc.get("username"))
+        or not auth.verify_password(doc.get("password_hash"), body.password)
+    ):
+        # Same message either way: don't reveal which half was wrong.
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    return TokenOut(username=doc["username"], token=auth.create_token(doc["username"]))

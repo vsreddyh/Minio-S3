@@ -4,6 +4,25 @@ from typing import List, Optional
 from pydantic import BaseModel, Field
 
 
+USERNAME_PATTERN = r"^[A-Za-z0-9_-]{3,32}$"
+
+
+class RegisterIn(BaseModel):
+    username: str = Field(pattern=USERNAME_PATTERN)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class LoginIn(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class TokenOut(BaseModel):
+    username: str
+    token: str
+    token_type: str = "bearer"
+
+
 class Image(BaseModel):
     name: str
     createdAt: datetime
