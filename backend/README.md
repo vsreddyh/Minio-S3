@@ -1,8 +1,9 @@
 # Backend (FastAPI)
 
-FastAPI service for image ingestion, listing, and health reporting. MongoDB
-stores metadata, MinIO is the hot store, AWS S3 is the cold mirror, and Redis
-caches presigned URLs.
+FastAPI service for image ingestion, listing, health reporting, and
+popularity tiering. MongoDB stores metadata, MinIO is the hot ingest store
+and source of truth, AWS S3 is the hot-copy store for promoted images
+(cold tail stays MinIO-only), and Redis caches presigned URLs.
 
 ## Local setup
 
@@ -15,13 +16,24 @@ uvicorn app.main:app --reload --port 8000
 ```
 
 The API expects MongoDB, MinIO, and Redis to be reachable. AWS credentials are
-optional: without them the S3 fallback and nightly mirror are disabled, but the
-service still starts and `/health` reports the missing pieces.
+optional: without them hot promotion plus the S3 read paths are skipped
+(everything stays MinIO-only, `tier` converges to `cold`), but the service
+and the nightly tiering run still work and `/health` reports the missing
+pieces. The nightly job is `python3 -m app.tiering` via `cronjob.sh`
+(00:00): it scores engagement and converges placement with hysteresis —
+see `TIER_*` below.
 
 Configuration is read from the environment (see `../.env.example`):
 `MONGO_URI`, `MONGO_DB`, `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`,
 `MINIO_SECRET_KEY`, `MINIO_BUCKET`, `AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_S3_BUCKET`, `REDIS_URL`.
+`AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_S3_BUCKET`, `REDIS_URL`
+(or legacy `REDIS_HOST`/`REDIS_PORT`/`REDIS_PASSWORD`, and
+`AWS_DEFAULT_REGION` as the region fallback),
+`LIKE_RATE_LIMIT`, `LIKE_RATE_WINDOW_S`, `TRUSTED_PROXY_CIDRS`,
+`VIEW_COOLDOWN_S`,
+`TIER_W_LIKES`, `TIER_W_VIEWS`, `TIER_HALFLIFE_DAYS`, `TIER_PROMOTE`,
+`TIER_DEMOTE` (score = `likes*W_L + views*W_V` with halflife decay;
+`hot` at/above promote, `cold` below demote, `s3` keeps a copy in between).
 
 ## Tests
 
