@@ -8,6 +8,8 @@ class Image(BaseModel):
     name: str
     createdAt: datetime
     likes: int = 0
+    views: int = 0
+    last_viewed_at: Optional[datetime] = None
 
 
 class ImageOut(BaseModel):
@@ -17,9 +19,16 @@ class ImageOut(BaseModel):
     name: str
     createdAt: datetime
     likes: int = 0
+    views: int = 0
+    last_viewed_at: Optional[datetime] = None
 
 
 class LikeResponse(BaseModel):
     name: str
     likes: int = Field(default=0, ge=0)
     liked: bool = False
+
+
+class ViewResponse(BaseModel):
+    name: str
+    views: int = Field(default=0, ge=0)

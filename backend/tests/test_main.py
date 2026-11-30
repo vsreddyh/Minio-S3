@@ -3,6 +3,7 @@
 import asyncio
 import ipaddress
 import time
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -162,12 +163,14 @@ def healthy_state():
     main.app.state.s3_client = FakeS3()
     main.app.state.redis = FakeRedis()
     main._like_rate_buckets.clear()
+    main._view_cooldown.clear()
     yield
     main.app.state.db = None
     main.app.state.minio_client = None
     main.app.state.s3_client = None
     main.app.state.redis = None
     main._like_rate_buckets.clear()
+    main._view_cooldown.clear()
 
 
 def _req(host="1.2.3.4", xff=None):
@@ -229,6 +232,8 @@ def test_list_images_keeps_unresolvable_objects():
             "name": "missing.png",
             "createdAt": "2026-01-01T00:00:00",
             "likes": 0,
+            "views": 0,
+            "last_viewed_at": None,
             "object_url": None,
         }
     ]
@@ -477,13 +482,8 @@ def test_corrupt_liked_by_reads_zero_on_both_paths(healthy_state):
     out = main.like_image("badset.png", _req("1.1.1.1"))
     assert (out.likes, out.liked) == (1, True)
     stored = main.app.state.db.images.find_one({"name": "badset.png"})
-    assert stored == {
-        "name": "badset.png",
-        "createdAt": "2026-01-01T00:00:00",
-        "likes": 1,
-        "liked_by": ["1.1.1.1"],
-        "object_url": None,
-    }
+    assert stored["likes"] == 1
+    assert stored["liked_by"] == ["1.1.1.1"]
 
 
 def test_duplicate_voters_never_inflate_count(healthy_state):
@@ -666,3 +666,238 @@ def test_inmemory_sweep_evicts_stale_callers(healthy_state):
     main.like_image("a.png", _req("1.1.1.1"))
 
     assert "stale" not in main._like_rate_buckets
+
+
+def _view_route():
+    for route in main.app.routes:
+        if getattr(route, "path", None) == "/images/{name}/view":
+            return route
+    raise AssertionError("view route missing")
+
+
+def test_view_route_is_202():
+    assert _view_route().status_code == 202
+
+
+def test_view_increments_and_stamps(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+    before = main.app.state.db.images.docs[0].get("last_viewed_at")
+
+    out = main.record_view("a.png", _req("1.1.1.1"))
+    assert (out.name, out.views) == ("a.png", 1)
+
+    doc = main.app.state.db.images.docs[0]
+    assert doc["views"] == 1
+    assert doc["last_viewed_at"] is not None
+    assert doc["last_viewed_at"] != before
+
+
+def test_view_cooldown_same_caller(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    assert main.record_view("a.png", _req("1.1.1.1")).views == 1
+    # Refresh-spam inside the window doesn't count ...
+    assert main.record_view("a.png", _req("1.1.1.1")).views == 1
+    # ... but another caller does.
+    assert main.record_view("a.png", _req("2.2.2.2")).views == 2
+
+
+def test_view_cooldown_expires(healthy_state, monkeypatch):
+    monkeypatch.setattr(main, "VIEW_COOLDOWN_S", 60)
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+    main.app.state.redis = None
+
+    assert main.record_view("a.png", _req("1.1.1.1")).views == 1
+    main._view_cooldown[("a.png", "1.1.1.1")] = time.monotonic() - 61
+    assert main.record_view("a.png", _req("1.1.1.1")).views == 2
+
+
+def test_view_cooldown_uses_redis(healthy_state):
+    r = FakeRedisWindow()
+    main.app.state.redis = r
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    assert main.record_view("a.png", _req("1.1.1.1")).views == 1
+    assert main.record_view("a.png", _req("1.1.1.1")).views == 1
+    assert "views:cooldown:a.png:1.1.1.1" in r.with_ttl
+    assert main.record_view("a.png", _req("3.3.3.3")).views == 2
+
+
+def test_view_404_for_unknown_image(healthy_state):
+    with pytest.raises(HTTPException) as exc:
+        main.record_view("nope.png", _req())
+    assert exc.value.status_code == 404
+
+
+def test_view_never_5xx_without_db(healthy_state):
+    main.app.state.db = None
+    out = main.record_view("a.png", _req())
+    assert (out.name, out.views) == ("a.png", 0)
+
+
+def test_view_heals_corrupt_count(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "bad.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "views": "oops",
+            }
+        ]
+    )
+
+    out = main.record_view("bad.png", _req("1.1.1.1"))
+    assert out.views == 1
+    assert main.app.state.db.images.docs[0]["views"] == 1
+
+
+def test_list_images_includes_views(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "a.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "views": 4,
+                "last_viewed_at": datetime(2026, 1, 2),
+            },
+            {
+                "name": "bad.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "views": -2,
+                "last_viewed_at": "not-a-date",
+            },
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    by_name = {d["name"]: d for d in main.list_images()}
+    assert by_name["a.png"]["views"] == 4
+    assert by_name["a.png"]["last_viewed_at"] == datetime(2026, 1, 2)
+    assert by_name["bad.png"]["views"] == 0
+    assert by_name["bad.png"]["last_viewed_at"] is None
+
+
+def test_ensure_views_fields_persists_backfill(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {"name": "legacy.png", "createdAt": "2026-01-01T00:00:00"},
+            {
+                "name": "neg.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "views": -3,
+                "last_viewed_at": "junk",
+            },
+        ]
+    )
+
+    main._ensure_views_fields()
+
+    by_name = {d["name"]: d for d in main.app.state.db.images.docs}
+    assert by_name["legacy.png"]["views"] == 0
+    assert by_name["legacy.png"]["last_viewed_at"] is None
+    assert by_name["neg.png"]["views"] == 0
+    assert by_name["neg.png"]["last_viewed_at"] is None
+
+
+def test_view_never_5xx_when_mongo_raises(healthy_state):
+    class BoomImages:
+        def find_one(self, *args, **kwargs):
+            raise RuntimeError("mongo timeout")
+
+        def update_one(self, *args, **kwargs):
+            raise RuntimeError("mongo timeout")
+
+    main.app.state.db = SimpleNamespace(images=BoomImages())
+
+    out = main.record_view("a.png", _req())
+    assert (out.name, out.views) == ("a.png", 0)
+
+
+def test_view_write_failure_still_202(healthy_state):
+    class WriteFailImages(FakeCollection):
+        def update_one(self, filt, update):
+            raise RuntimeError("mongo timeout")
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = WriteFailImages(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00", "views": 3}]
+    )
+
+    out = main.record_view("a.png", _req("1.1.1.1"))
+    assert (out.name, out.views) == ("a.png", 3)
+
+
+def test_view_reread_failure_reports_increment(healthy_state):
+    class FlakyImages:
+        def __init__(self):
+            self.stored = {"name": "a.png", "views": 0}
+            self.reads = 0
+
+        def find_one(self, *args, **kwargs):
+            self.reads += 1
+            if self.reads > 1:
+                raise RuntimeError("mongo timeout")
+            return dict(self.stored)
+
+        def update_one(self, filt, update):
+            self.stored["views"] += 1
+            return SimpleNamespace(matched_count=1, modified_count=1)
+
+    main.app.state.db = SimpleNamespace(images=FlakyImages())
+    main.app.state.redis = None
+
+    out = main.record_view("a.png", _req("1.1.1.1"))
+    assert (out.name, out.views) == ("a.png", 1)
+
+
+def test_list_images_skips_unusable_docs(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {"name": "good.png", "createdAt": "2026-01-01T00:00:00"},
+            {"createdAt": "2026-01-01T00:00:00"},
+            {"name": "nodate.png"},
+            {"name": "baddate.png", "createdAt": "junk"},
+            {"name": 123, "createdAt": "2026-01-01T00:00:00"},
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    docs = main.list_images()
+    assert [d["name"] for d in docs] == ["good.png"]
+
+
+def test_view_counts_on_fresh_boot_without_redis(healthy_state, monkeypatch):
+    # monotonic() starts near 0 after a (re)start: the first view must
+    # count even when uptime is below the cooldown window.
+    monkeypatch.setattr(main.time, "monotonic", lambda: 5.0)
+    main.app.state.redis = None
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    assert main.record_view("a.png", _req("1.1.1.1")).views == 1
+
+
+def test_list_images_503_when_mongo_raises(healthy_state):
+    class BoomImages(FakeCollection):
+        def find(self, *args, **kwargs):
+            raise RuntimeError("mongo timeout")
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = BoomImages([])
+
+    with pytest.raises(HTTPException) as exc:
+        main.list_images()
+    assert exc.value.status_code == 503

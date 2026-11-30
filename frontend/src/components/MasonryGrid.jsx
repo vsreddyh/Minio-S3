@@ -1,4 +1,4 @@
-import React, {useEffect, useState, useImperativeHandle, forwardRef} from 'react';
+import React, {useEffect, useState, useRef, useImperativeHandle, forwardRef} from 'react';
 import Masonry from 'react-masonry-css';
 import { API_BASE_URL } from '../config';
 import './MasonryGrid.css';
@@ -7,6 +7,10 @@ const MasonryGrid = forwardRef((props, ref) => {
   const [images, setImages] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  // Images already counted this page-load: the beacon fires once per image
+  // per load, so scrolling back and forth can't inflate views (the backend
+  // cooldown window is only a backstop against refresh-spam).
+  const viewedRef = useRef(new Set());
 
   const fetchImages = async () => {
     setLoading(true);
@@ -33,6 +37,39 @@ const MasonryGrid = forwardRef((props, ref) => {
   useEffect(() => {
     fetchImages();
   }, []);
+
+  // Count a real display (not a listing call): when a card first enters the
+  // viewport, fire-and-forget a view beacon. Failures are swallowed — the
+  // beacon must never break the gallery.
+  useEffect(() => {
+    if (images.length === 0) return;
+    // Older/constrained browsers may lack IntersectionObserver: no beacon
+    // then, and the gallery must keep working regardless.
+    if (typeof IntersectionObserver === 'undefined') return;
+    const seen = viewedRef.current;
+    const sendView = (name) => {
+      if (!name || seen.has(name)) return;
+      seen.add(name);
+      fetch(`${API_BASE_URL}/images/${encodeURIComponent(name)}/view`, {
+        method: 'POST',
+      }).catch(() => {});
+    };
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const name = entry.target.getAttribute('data-name');
+            observer.unobserve(entry.target);
+            sendView(name);
+          }
+        }
+      },
+      { rootMargin: '0px 0px -20% 0px' }
+    );
+    const nodes = document.querySelectorAll('.masonry-view[data-name]');
+    nodes.forEach((node) => observer.observe(node));
+    return () => observer.disconnect();
+  }, [images]);
 
   useImperativeHandle(ref, () => ({
     refreshImages: fetchImages
@@ -69,7 +106,7 @@ const MasonryGrid = forwardRef((props, ref) => {
       columnClassName="masonry-grid_column"
     >
       {images.map((img, idx) => (
-        <div key={idx} className="masonry-item">
+        <div key={idx} className="masonry-item masonry-view" data-name={img.name}>
           <img
             src={img.object_url}
             alt={img.alt || img.name || `image-${idx}`}
