@@ -1553,3 +1553,31 @@ def test_file_both_variants_missing_is_404(healthy_state):
     with pytest.raises(HTTPException) as exc:
         main.get_image_file("a.png", _webp_req())
     assert exc.value.status_code == 404
+
+
+def test_upload_mislabeled_webp_keeps_original(healthy_state):
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg()
+    main.app.state.db = FakeDB([])
+    store = FakeMinioUpload()
+    main.app.state.minio_client = store
+
+    from fastapi import UploadFile
+
+    async def run():
+        return await main.upload_image(
+            UploadFile(
+                file=io.BytesIO(jpg),
+                filename="photo.webp",
+                headers={"content-type": "image/jpeg"},
+            )
+        )
+
+    out = asyncio.run(run())
+    doc = main.app.state.db.images.docs[0]
+    assert out["name"] == doc["name"]
+    assert doc["variant"] is None
+    assert doc["bytes_saved"] == 0
+    # Original bytes intact under the original name; nothing overwritten.
+    assert store.buckets["newbucket"][doc["name"]] == jpg

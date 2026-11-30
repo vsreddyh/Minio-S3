@@ -126,3 +126,13 @@ def test_exif_orientation_baked_in():
     assert webp is not None
     with Image.open(io.BytesIO(webp)) as out:
         assert out.size == (40, 60)
+
+
+def test_mislabeled_webp_name_yields_no_variant():
+    jpg = photo_jpeg((64, 48))
+    webp = variants.make_webp_variant(jpg)
+    assert webp is not None and len(webp) < len(jpg)
+    # Same stem+ext as the original: storing it would overwrite the upload.
+    info = variants.select_variant("abc.webp", jpg, webp)
+    assert info["variant"] is None
+    assert info["bytes_saved"] == 0

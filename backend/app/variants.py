@@ -91,7 +91,13 @@ def select_variant(original_name: str, original: bytes, webp: bytes | None) -> d
     }
     if not webp or len(webp) >= len(original or b""):
         return info
-    info["variant"] = variant_name(original_name)
+    name = variant_name(original_name)
+    if not name or name == original_name:
+        # Mislabeled upload (e.g. JPEG bytes named *.webp): the variant put
+        # would overwrite the original, so there is no variant.
+        print(f"WARNING: variant name collides with original {original_name!r}; skipping variant")
+        return info
+    info["variant"] = name
     info["variant_bytes"] = len(webp)
     info["bytes_saved"] = len(original) - len(webp)
     return info
