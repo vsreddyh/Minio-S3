@@ -256,6 +256,13 @@ def run_once(db, minio_client, s3_client, redis_client, cfg: dict,
             # A None client means the store couldn't be checked at all
             # (unreachable at startup / creds missing): unknown, never
             # absent. Any unknown skips placement below.
+            # A None client means "couldn't check", except S3 without
+            # configured creds: S3 was never usable, so it cannot hold a
+            # copy of ours — treat as absent. (MinIO has no unconfigured
+            # state; a None MinIO client is always an outage.)
+            s3_configured = bool(
+                os.getenv("AWS_ACCESS_KEY_ID") and os.getenv("AWS_SECRET_ACCESS_KEY")
+            )
             has_minio = (
                 _check_minio(minio_client, minio_bucket, name)
                 if minio_client is not None
@@ -264,7 +271,7 @@ def run_once(db, minio_client, s3_client, redis_client, cfg: dict,
             has_s3 = (
                 _check_s3(s3_client, s3_bucket, name)
                 if s3_client is not None
-                else None
+                else (None if s3_configured else False)
             )
             prev_tier = d.get("tier")
             if has_minio is None or has_s3 is None:
@@ -299,10 +306,9 @@ def run_once(db, minio_client, s3_client, redis_client, cfg: dict,
             moved = False
             if tier == "hot":
                 if s3_client is None:
-                    # Measurably absent S3 (no creds / unreachable at
-                    # startup): keep tier, retry copy once S3 returns.
-                    print(f"WARNING: {name!r} scores hot but S3 is unavailable")
-                    stats["errors"] += 1
+                    # S3 not configured: nothing to copy to and nothing to
+                    # delete. Keep the tier, record the score; placement
+                    # converges once S3 is configured. Not an error.
                     _store(db, name, score, None, prev_tier)
                     continue
                 if not has_s3:

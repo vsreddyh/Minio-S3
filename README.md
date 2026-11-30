@@ -22,7 +22,10 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
 - `GET /images` resolves each image to a presigned URL: Redis → tier-aware
   store (`hot` images S3 first, otherwise MinIO first, 1h URLs) → fallback
   store, then caches in Redis. `variant_url` carries the presigned WebP for
-  `<picture>` sources (None when no variant). There is no pagination: every addressable
+  `<picture>` sources (None when no variant). MinIO URLs are signed for the
+  browser-reachable `MINIO_PUBLIC_ENDPOINT` (default `localhost:9000`;
+  point it at the tunnel host/domain in deployed setups), never the
+  compose-internal `minio:9000`. There is no pagination: every addressable
   document is returned (docs with an unusable `name` are skipped loudly by
   both the API and the worker; docs with a bad `createdAt` but a usable
   `name` are skipped by the API yet still scored by the worker, which falls
@@ -90,7 +93,8 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   are reported, not hidden); changed placements or tier preferences
   invalidate `signedurl:<obj>` in Redis. `tier` + `score` are stored on each doc and visible in
   `GET /images`, which resolves hot images S3-first and the rest
-  MinIO-first.
+  MinIO-first. Without AWS credentials the worker still scores every
+  image but never moves placement (nothing to copy to or delete from).
 
 ## Run (Docker Compose)
 
@@ -112,7 +116,7 @@ Use a browser-reachable URL (the default `http://localhost:8000`), not the
 compose-internal `backend:8000` hostname.
 
 Services: `frontend`, `backend` (`vsreddyh/minios3backend`), `mongo:noble`,
-`redis:latest`, `minio/minio:latest` — see `docker-compose.yml`.
+`redis:latest`, `minio` via `cgr.dev/chainguard/minio:latest` — see `docker-compose.yml`.
 The backend needs MinIO/S3 bucket env (see `.env.example`) and optionally
 AWS credentials for hot promotion and S3 reads; without them everything
 stays MinIO-only.
