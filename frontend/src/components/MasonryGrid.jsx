@@ -38,7 +38,7 @@ const MasonryGrid = forwardRef((props, ref) => {
   const viewedRef = useRef(new Set());
   // Viewer's liked names, persisted across reloads until sign-in (#14).
   const [likedSet, setLikedSet] = useState(loadLiked);
-  // Sort toggle: recent (fetch order, current behavior) vs top (likes desc,
+  // Sort toggle: recent (newest first by createdAt) vs top (likes desc,
   // views break ties — a UI ordering, not the worker's decayed score).
   const [sortMode, setSortMode] = useState('recent');
   // In-flight like/unlike per image: ignores double-clicks while the
@@ -109,7 +109,9 @@ const MasonryGrid = forwardRef((props, ref) => {
   }));
 
   // Heart toggle with optimistic count; rolls back on API error and
-  // reconciles with the server count on success.
+  // reconciles with the server count on success. likedSet is only ever
+  // touched through functional updates so concurrent toggles on other
+  // cards can't be clobbered by a stale closure.
   const toggleLike = async (img) => {
     const name = img && img.name;
     if (!name || pendingRef.current.has(name)) return;
@@ -117,14 +119,21 @@ const MasonryGrid = forwardRef((props, ref) => {
     const delta = wasLiked ? -1 : 1;
     pendingRef.current.add(name);
 
-    const nextLiked = new Set(likedSet);
-    if (wasLiked) {
-      nextLiked.delete(name);
-    } else {
-      nextLiked.add(name);
-    }
-    setLikedSet(nextLiked);
-    saveLiked(nextLiked);
+    const applyLiked = (fn) => {
+      setLikedSet((prev) => {
+        const next = new Set(prev);
+        fn(next);
+        saveLiked(next);
+        return next;
+      });
+    };
+    applyLiked((next) => {
+      if (wasLiked) {
+        next.delete(name);
+      } else {
+        next.add(name);
+      }
+    });
     setImages((prev) =>
       prev.map((it) =>
         it.name === name
@@ -146,18 +155,25 @@ const MasonryGrid = forwardRef((props, ref) => {
         );
       }
       if (body && typeof body.liked === 'boolean' && body.liked !== !wasLiked) {
-        const reconciled = new Set(nextLiked);
-        if (body.liked) {
-          reconciled.add(name);
-        } else {
-          reconciled.delete(name);
-        }
-        setLikedSet(reconciled);
-        saveLiked(reconciled);
+        applyLiked((next) => {
+          if (body.liked) {
+            next.add(name);
+          } else {
+            next.delete(name);
+          }
+        });
       }
     } catch (err) {
       console.error('Failed to toggle like:', err);
-      // Roll back the optimistic update.
+      // Roll back only this card's bit; other cards' concurrent toggles
+      // survive because the update is functional, not a stale snapshot.
+      applyLiked((next) => {
+        if (wasLiked) {
+          next.add(name);
+        } else {
+          next.delete(name);
+        }
+      });
       setImages((prev) =>
         prev.map((it) =>
           it.name === name
@@ -165,18 +181,18 @@ const MasonryGrid = forwardRef((props, ref) => {
             : it
         )
       );
-      setLikedSet(likedSet);
-      saveLiked(likedSet);
     } finally {
       pendingRef.current.delete(name);
     }
   };
 
   const visibleImages = useMemo(() => {
-    if (sortMode !== 'top') return images;
-    return [...images].sort(
-      (a, b) => (b.likes || 0) - (a.likes || 0) || (b.views || 0) - (a.views || 0)
-    );
+    const byLikes = (a, b) =>
+      (b.likes || 0) - (a.likes || 0) || (b.views || 0) - (a.views || 0);
+    if (sortMode === 'top') return [...images].sort(byLikes);
+    // Recent = newest first by creation time, not backend fetch order
+    // (the listing has no DB sort).
+    return [...images].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   }, [images, sortMode]);
 
   const breakpointCols = {
