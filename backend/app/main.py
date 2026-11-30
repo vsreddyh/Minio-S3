@@ -118,6 +118,28 @@ def startup_db_client():
     except Exception:
         app.state.redis = None
 
+    _ensure_likes_fields()
+
+
+def _ensure_likes_fields() -> None:
+    """Persisted backfill for docs written before likes existed (issue #9).
+
+    GET /images also defaults missing likes to 0 in-memory, but direct-Mongo
+    consumers (popularity tiering in #11, aggregations/sorts on `likes`)
+    need the fields on the stored docs. Failures are swallowed so a
+    half-reachable Mongo never breaks startup.
+    """
+    db = getattr(app.state, "db", None)
+    if db is None:
+        return
+    for field, default in (("likes", 0), ("liked_by", [])):
+        try:
+            db.images.update_many(
+                {field: {"$exists": False}}, {"$set": {field: default}}
+            )
+        except Exception:
+            pass
+
 
 @app.on_event("shutdown")
 def shutdown_db_client():
@@ -127,12 +149,12 @@ def shutdown_db_client():
 
 
 def _caller_identity(request: Request) -> str:
-    """Best-effort per-caller id pre-auth (proxy-aware IP)."""
-    forwarded = request.headers.get("x-forwarded-for") if request else None
-    if forwarded:
-        first = forwarded.split(",")[0].strip()
-        if first:
-            return first
+    """Pre-auth per-caller id: the direct peer IP.
+
+    X-Forwarded-For is deliberately ignored: it is client-controlled, so
+    trusting it would let anyone mint a fresh identity per request and
+    farm likes / vote as someone else. Real auth is issue #14.
+    """
     client = getattr(request, "client", None) if request else None
     host = getattr(client, "host", None)
     if host:
@@ -141,13 +163,24 @@ def _caller_identity(request: Request) -> str:
 
 
 def _check_like_rate_limit(caller: str) -> None:
-    """Cap like/unlike actions per caller. Raises 429 when exceeded."""
+    """Cap state-changing like/unlike actions per caller. Raises 429 when exceeded.
+
+    One shared bucket for like+unlike (callers pass the bare identity).
+    Redis is the real limiter; the in-memory map is best-effort fallback
+    only (per-process, so the effective limit multiplies by worker count
+    while Redis is down).
+    """
     r = getattr(app.state, "redis", None)
     if r is not None:
         try:
             key = f"likes:ratelimit:{caller}"
+            # SET NX with expiry first so the window key always carries a
+            # TTL; a pre-existing key without one is repaired below. Either
+            # way the key can never get stuck expiring never -> no caller
+            # can be 429'd forever by a torn write.
+            r.set(key, 0, ex=LIKE_RATE_WINDOW_S, nx=True)
             count = r.incr(key)
-            if count == 1:
+            if r.ttl(key) == -1:
                 r.expire(key, LIKE_RATE_WINDOW_S)
             if count > LIKE_RATE_LIMIT:
                 raise HTTPException(
@@ -159,11 +192,21 @@ def _check_like_rate_limit(caller: str) -> None:
         except Exception:
             pass  # fall through to in-memory bucket
     now = time.monotonic()
+    cutoff = now - LIKE_RATE_WINDOW_S
+    # Opportunistic sweep so caller keys cannot accumulate while Redis is
+    # down: drop every bucket whose whole window has expired.
+    for other in list(_like_rate_buckets):
+        if other == caller:
+            continue
+        live = [t for t in _like_rate_buckets[other] if t > cutoff]
+        if live:
+            _like_rate_buckets[other] = live
+        else:
+            del _like_rate_buckets[other]
     bucket = _like_rate_buckets.get(caller)
     if bucket is None:
         bucket = []
         _like_rate_buckets[caller] = bucket
-    cutoff = now - LIKE_RATE_WINDOW_S
     # Timestamps are append-ordered, so expired entries are a prefix.
     bucket[:] = [t for t in bucket if t > cutoff]
     if len(bucket) >= LIKE_RATE_LIMIT:
@@ -460,9 +503,22 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
 
 def _like_status(name: str, caller: str) -> LikeResponse:
     doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
-    likes = int(doc.get("likes", 0) or 0)
+    if doc is None:
+        # Deleted between the existence check and this read.
+        raise HTTPException(status_code=404, detail="Image not found")
     liked_by = doc.get("liked_by") or []
-    return LikeResponse(name=name, likes=max(likes, 0), liked=caller in liked_by)
+    true_count = len(liked_by)
+    if int(doc.get("likes", 0) or 0) != true_count:
+        # Heal count-vs-set divergence (legacy edits, torn writes):
+        # liked_by is the source of truth, so every like/unlike call
+        # converges the stored count instead of drifting further.
+        try:
+            app.state.db.images.update_one(
+                {"name": name}, {"$set": {"likes": true_count}}
+            )
+        except Exception:
+            pass
+    return LikeResponse(name=name, likes=true_count, liked=caller in liked_by)
 
 
 @app.post("/images/{name}/like", response_model=LikeResponse)
@@ -470,10 +526,13 @@ def like_image(name: str, request: Request):
     """Idempotently like an image as the caller. Double-like doesn't double-count."""
     if app.state.db is None:
         raise HTTPException(status_code=503, detail="Database not available")
-    if app.state.db.images.find_one({"name": name}, {"_id": 0, "name": 1}) is None:
+    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
+    if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
     caller = _caller_identity(request)
-    _check_like_rate_limit(f"{caller}:like")
+    if caller in (doc.get("liked_by") or []):
+        return _like_status(name, caller)  # no-op: consumes no quota
+    _check_like_rate_limit(caller)
     # Atomic: only increment when this caller hasn't liked yet. Also backfills
     # pre-likes docs (missing liked_by/likes) via $addToSet/$inc.
     app.state.db.images.update_one(
@@ -488,16 +547,15 @@ def unlike_image(name: str, request: Request):
     """Idempotently remove the caller's like. Unliking twice stays at one decrement."""
     if app.state.db is None:
         raise HTTPException(status_code=503, detail="Database not available")
-    if app.state.db.images.find_one({"name": name}, {"_id": 0, "name": 1}) is None:
+    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
+    if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
     caller = _caller_identity(request)
-    _check_like_rate_limit(f"{caller}:unlike")
+    if caller not in (doc.get("liked_by") or []):
+        return _like_status(name, caller)  # no-op: consumes no quota
+    _check_like_rate_limit(caller)
     app.state.db.images.update_one(
         {"name": name, "liked_by": caller},
         {"$pull": {"liked_by": caller}, "$inc": {"likes": -1}},
     )
-    # Clamp at zero in case of legacy/inconsistent counts.
-    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
-    if doc is not None and int(doc.get("likes", 0) or 0) < 0:
-        app.state.db.images.update_one({"name": name}, {"$set": {"likes": 0}})
     return _like_status(name, caller)

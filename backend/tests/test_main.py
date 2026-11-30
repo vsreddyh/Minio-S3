@@ -1,6 +1,7 @@
 """Lightweight tests that do not require MongoDB, MinIO, S3, or Redis."""
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +19,10 @@ class FakeCollection:
 
     def _matches(self, doc, filt):
         for key, cond in (filt or {}).items():
-            if isinstance(cond, dict) and "$ne" in cond:
+            if isinstance(cond, dict) and "$exists" in cond:
+                if (key in doc) != bool(cond["$exists"]):
+                    return False
+            elif isinstance(cond, dict) and "$ne" in cond:
                 val = cond["$ne"]
                 cur = doc.get(key)
                 if isinstance(cur, list):
@@ -35,6 +39,23 @@ class FakeCollection:
                     return False
         return True
 
+    def _apply_update(self, doc, update):
+        for op, changes in update.items():
+            if op == "$addToSet":
+                for k, v in changes.items():
+                    doc.setdefault(k, [])
+                    if v not in doc[k]:
+                        doc[k].append(v)
+            elif op == "$inc":
+                for k, v in changes.items():
+                    doc[k] = int(doc.get(k, 0) or 0) + v
+            elif op == "$pull":
+                for k, v in changes.items():
+                    doc[k] = [x for x in (doc.get(k) or []) if x != v]
+            elif op == "$set":
+                for k, v in changes.items():
+                    doc[k] = v
+
     def find_one(self, filt=None, proj=None):
         for doc in self.docs:
             if self._matches(doc, filt):
@@ -44,23 +65,17 @@ class FakeCollection:
     def update_one(self, filt, update):
         for doc in self.docs:
             if self._matches(doc, filt):
-                for op, changes in update.items():
-                    if op == "$addToSet":
-                        for k, v in changes.items():
-                            doc.setdefault(k, [])
-                            if v not in doc[k]:
-                                doc[k].append(v)
-                    elif op == "$inc":
-                        for k, v in changes.items():
-                            doc[k] = int(doc.get(k, 0) or 0) + v
-                    elif op == "$pull":
-                        for k, v in changes.items():
-                            doc[k] = [x for x in (doc.get(k) or []) if x != v]
-                    elif op == "$set":
-                        for k, v in changes.items():
-                            doc[k] = v
+                self._apply_update(doc, update)
                 return SimpleNamespace(matched_count=1, modified_count=1)
         return SimpleNamespace(matched_count=0, modified_count=0)
+
+    def update_many(self, filt, update):
+        n = 0
+        for doc in self.docs:
+            if self._matches(doc, filt):
+                self._apply_update(doc, update)
+                n += 1
+        return SimpleNamespace(matched_count=n, modified_count=n)
 
     def insert_one(self, doc):
         self.docs.append(dict(doc))
@@ -107,6 +122,38 @@ class FakeRedis:
         return True
 
 
+class FakeRedisWindow:
+    """Minimal Redis double exercising the atomic-window rate-limit path."""
+
+    def __init__(self):
+        self.vals = {}
+        self.with_ttl = set()
+
+    def ping(self):
+        return True
+
+    def set(self, key, val, ex=None, nx=False):
+        if nx and key in self.vals:
+            return None
+        self.vals[key] = int(val)
+        if ex is not None:
+            self.with_ttl.add(key)
+        return True
+
+    def incr(self, key):
+        self.vals[key] = int(self.vals.get(key, 0)) + 1
+        return self.vals[key]
+
+    def ttl(self, key):
+        if key not in self.vals:
+            return -2
+        return 100 if key in self.with_ttl else -1
+
+    def expire(self, key, secs):
+        self.with_ttl.add(key)
+        return True
+
+
 @pytest.fixture
 def healthy_state():
     main.app.state.db = FakeDB()
@@ -122,8 +169,9 @@ def healthy_state():
     main._like_rate_buckets.clear()
 
 
-def _req(host="1.2.3.4"):
-    return SimpleNamespace(headers={}, client=SimpleNamespace(host=host))
+def _req(host="1.2.3.4", xff=None):
+    headers = {"x-forwarded-for": xff} if xff else {}
+    return SimpleNamespace(headers=headers, client=SimpleNamespace(host=host))
 
 
 def test_root():
@@ -244,7 +292,25 @@ def test_like_404_for_unknown_image(healthy_state):
     assert exc.value.status_code == 404
 
 
-def test_like_rate_limited(healthy_state, monkeypatch):
+def test_like_rate_limited_shared_bucket(healthy_state, monkeypatch):
+    monkeypatch.setattr(main, "LIKE_RATE_LIMIT", 2)
+    monkeypatch.setattr(main, "LIKE_RATE_WINDOW_S", 60)
+    main.app.state.db = FakeDB(
+        [
+            {"name": "a.png", "createdAt": "2026-01-01T00:00:00"},
+            {"name": "b.png", "createdAt": "2026-01-01T00:00:00"},
+        ]
+    )
+
+    # like + unlike share one 2-action budget ...
+    main.like_image("a.png", _req("7.7.7.7"))
+    main.unlike_image("a.png", _req("7.7.7.7"))
+    with pytest.raises(HTTPException) as exc:
+        main.like_image("b.png", _req("7.7.7.7"))
+    assert exc.value.status_code == 429
+
+
+def test_like_noop_consumes_no_quota(healthy_state, monkeypatch):
     monkeypatch.setattr(main, "LIKE_RATE_LIMIT", 2)
     monkeypatch.setattr(main, "LIKE_RATE_WINDOW_S", 60)
     main.app.state.db = FakeDB(
@@ -252,7 +318,97 @@ def test_like_rate_limited(healthy_state, monkeypatch):
     )
 
     main.like_image("a.png", _req("7.7.7.7"))
+    # Repeated no-ops are free ...
     main.like_image("a.png", _req("7.7.7.7"))
+    main.like_image("a.png", _req("7.7.7.7"))
+    # ... so one quota unit is still left for a real action.
+    out = main.unlike_image("a.png", _req("7.7.7.7"))
+    assert (out.likes, out.liked) == (0, False)
     with pytest.raises(HTTPException) as exc:
         main.like_image("a.png", _req("7.7.7.7"))
     assert exc.value.status_code == 429
+
+
+def test_caller_identity_ignores_forwarded_header():
+    req = _req("1.1.1.1", xff="9.9.9.9, 10.0.0.1")
+    assert main._caller_identity(req) == "1.1.1.1"
+
+
+def test_spoofed_header_cannot_farm_likes(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    main.like_image("a.png", _req("1.1.1.1", xff="9.9.9.9"))
+    out = main.like_image("a.png", _req("1.1.1.1", xff="10.0.0.1"))
+    assert (out.likes, out.liked) == (1, True)
+
+
+def test_ensure_likes_fields_persists_backfill(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "legacy.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    main._ensure_likes_fields()
+
+    doc = main.app.state.db.images.docs[0]
+    assert doc["likes"] == 0
+    assert doc["liked_by"] == []
+
+
+def test_like_heals_divergent_count(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "a.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 5,
+                "liked_by": [],
+            }
+        ]
+    )
+
+    out = main.like_image("a.png", _req("1.1.1.1"))
+    assert out.likes == 1
+    assert main.app.state.db.images.docs[0]["likes"] == 1
+
+
+def test_like_status_missing_doc_is_404(healthy_state):
+    main.app.state.db = FakeDB([])
+    with pytest.raises(HTTPException) as exc:
+        main._like_status("gone.png", "1.1.1.1")
+    assert exc.value.status_code == 404
+
+
+def test_redis_stuck_key_gets_ttl_and_recovers(healthy_state):
+    r = FakeRedisWindow()
+    main.app.state.redis = r
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    # Legacy key stuck without a TTL and over the limit: still 429 once ...
+    key = "likes:ratelimit:5.5.5.5"
+    r.vals[key] = 999
+    with pytest.raises(HTTPException) as exc:
+        main.like_image("a.png", _req("5.5.5.5"))
+    assert exc.value.status_code == 429
+    # ... but the TTL is repaired, so the caller is not stuck forever.
+    assert key in r.with_ttl
+
+    # Next window (as if the key expired): the action goes through.
+    r.vals[key] = 0
+    out = main.like_image("a.png", _req("5.5.5.5"))
+    assert (out.likes, out.liked) == (1, True)
+
+
+def test_inmemory_sweep_evicts_stale_callers(healthy_state):
+    main.app.state.redis = None
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+    main._like_rate_buckets["stale"] = [time.monotonic() - 1000]
+
+    main.like_image("a.png", _req("1.1.1.1"))
+
+    assert "stale" not in main._like_rate_buckets
