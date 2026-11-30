@@ -1437,3 +1437,44 @@ def test_file_falls_back_to_original_when_variant_missing(healthy_state):
     main.app.state.s3_client = FakeS3File({})
 
     assert _collect(main.get_image_file("a.png", _webp_req())) == b"orig-bytes"
+
+
+def test_file_negotiated_response_varies_on_accept(healthy_state):
+    main.app.state.db = FakeDB([_doc_with_variant()])
+    main.app.state.minio_client = FakeMinioFiles(
+        {"a.png": b"orig-bytes", "a.webp": b"webp-bytes"}
+    )
+    main.app.state.s3_client = None
+
+    auto = main.get_image_file("a.png", _webp_req())
+    assert auto.headers["vary"] == "Accept"
+    fixed = main.get_image_file("a.png", _webp_req(), format="original")
+    assert "vary" not in fixed.headers
+
+
+def test_list_images_clamps_saving_without_variant(healthy_state):
+    main.app.state.minio_client = FakeMinio()
+    main.app.state.s3_client = FakeS3()
+    main.app.state.redis = None
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "a.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "variant": None,
+                "bytes_saved": 999,
+            },
+            {
+                "name": "b.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "variant": "b.webp",
+                "variant_bytes": 100,
+                "original_bytes": 400,
+                "bytes_saved": "lots",
+            },
+        ]
+    )
+
+    by_name = {d["name"]: d for d in main.list_images()}
+    assert by_name["a.png"]["bytes_saved"] == 0
+    assert by_name["b.png"]["bytes_saved"] == 300

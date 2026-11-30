@@ -58,7 +58,8 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
 - Gallery (`frontend/src/components/MasonryGrid.jsx`): heart button on each
   card with live count — optimistic increment, rollback on API error, liked
   state in `localStorage` per viewer (until sign-in, #14). Cards render a
-  `<picture>` element with the WebP `variant_url` source and JPEG fallback.
+  `<picture>` element with the WebP `variant_url` source and original-format
+  `<img>` fallback.
   Sort toggle: Recent (newest first) vs Top (likes desc, views break ties —
   a UI ordering, not the worker's decayed tiering score). All calls use
   the build-time `VITE_API_BASE_URL`, so tunnel URLs work unmodified.

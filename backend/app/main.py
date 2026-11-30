@@ -744,13 +744,21 @@ def list_images():
         if not isinstance(variant, str) or not variant:
             variant = None
         d["variant"] = variant
-        for field in ("variant_bytes", "original_bytes", "bytes_saved"):
+        for field in ("variant_bytes", "original_bytes"):
             value = d.get(field)
             d[field] = (
                 value
                 if isinstance(value, int) and not isinstance(value, bool) and value >= 0
                 else 0
             )
+        # A saving without a variant is a false dashboard number: the
+        # startup heal persists 0, and the listing must show the same.
+        saved = d.get("bytes_saved")
+        d["bytes_saved"] = 0 if variant is None else (
+            saved
+            if isinstance(saved, int) and not isinstance(saved, bool) and saved >= 0
+            else max(d["original_bytes"] - d["variant_bytes"], 0)
+        )
         # Tier-aware resolution: hot images are S3-first (MinIO fallback);
         # everything else stays MinIO-first (S3 fallback). The variant
         # follows the same preference; its URL feeds <picture> sources.
@@ -828,6 +836,9 @@ def get_image_file(name: str, request: Request = None, format: str = "auto"):
 
                 media_type = getattr(stat, "content_type", None) or "application/octet-stream"
                 headers = {"Content-Disposition": f'inline; filename="{name}"'}
+                if format == "auto":
+                    # Same URL varies by Accept: tell shared caches apart.
+                    headers["Vary"] = "Accept"
                 return StreamingResponse(minio_stream(), media_type=media_type, headers=headers)
             except S3Error as e:
                 if _s3_error_code(e) in _MISSING_S3_CODES:
@@ -860,6 +871,8 @@ def get_image_file(name: str, request: Request = None, format: str = "auto"):
 
                 media_type = obj.get("ContentType") or "application/octet-stream"
                 headers = {"Content-Disposition": f'inline; filename="{name}"'}
+                if format == "auto":
+                    headers["Vary"] = "Accept"
                 return StreamingResponse(s3_stream(), media_type=media_type, headers=headers)
             except HTTPException:
                 raise

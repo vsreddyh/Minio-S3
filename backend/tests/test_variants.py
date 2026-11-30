@@ -89,3 +89,17 @@ def test_webp_quality_env(monkeypatch, capsys):
         assert variants.webp_quality() == 80
     monkeypatch.setenv("WEBP_QUALITY", "60")
     assert variants.webp_quality() == 60
+
+
+def test_animated_gif_has_no_variant():
+    from PIL import Image
+
+    frames = [
+        Image.new("RGB", (32, 32), color)
+        for color in ((255, 0, 0), (0, 255, 0))
+    ]
+    buf = io.BytesIO()
+    frames[0].save(
+        buf, format="GIF", save_all=True, append_images=frames[1:], loop=0
+    )
+    assert variants.make_webp_variant(buf.getvalue()) is None

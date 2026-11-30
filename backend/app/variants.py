@@ -57,6 +57,10 @@ def make_webp_variant(data: bytes, quality: int | None = None) -> bytes | None:
         with Image.open(io.BytesIO(data)) as img:
             if img.format == "WEBP":
                 return None  # already optimal; nothing to gain
+            if getattr(img, "is_animated", False):
+                # A single-frame WebP would silently drop the animation:
+                # different content, not a quality trade-off.
+                return None
             img.load()
             if img.mode in ("RGBA", "LA", "PA"):
                 pass  # WebP handles alpha natively
