@@ -20,9 +20,10 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
 - `GET /images` resolves each image to a presigned URL: Redis → tier-aware
   store (`hot` images S3 first, otherwise MinIO first, 1h URLs) → fallback
   store, then caches in Redis. There is no pagination: every addressable
-  document is returned (docs with an unusable `name`/`createdAt` are skipped
-  loudly — they stay invisible to the API but the tiering worker still
-  scores them). `object_url` is `null` when the object can't be resolved
+  document is returned (docs with an unusable `name` are skipped loudly by
+  both the API and the worker; docs with a bad `createdAt` but a usable
+  `name` are skipped by the API yet still scored by the worker, which falls
+  back to `now`). `object_url` is `null` when the object can't be resolved
   from the reachable stores right now — missing, or a store unreachable or
   unconfigured — and that does not fail the rest of the listing. (A cached
   URL from before an outage may still be served; nulls are never cached.)
