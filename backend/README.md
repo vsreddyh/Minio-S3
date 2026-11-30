@@ -26,7 +26,9 @@ see `TIER_*` below.
 
 Configuration is read from the environment (see `../.env.example`):
 `MONGO_URI`, `MONGO_DB`, `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`,
-`MINIO_SECRET_KEY`, `MINIO_BUCKET`, `AWS_ACCESS_KEY_ID`,
+`MINIO_SECRET_KEY`, `MINIO_BUCKET`, `MINIO_PUBLIC_ENDPOINT`,
+`MINIO_PUBLIC_SECURE` (browser-facing signing endpoint; defaults to
+`localhost:9000`/plain HTTP), `AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_S3_BUCKET`, `REDIS_URL`
 (or legacy `REDIS_HOST`/`REDIS_PORT`/`REDIS_PASSWORD`, and
 `AWS_DEFAULT_REGION` as the region fallback),

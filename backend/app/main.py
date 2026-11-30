@@ -36,6 +36,14 @@ MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "localhost:9000")
 MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
 MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minioadmin")
 MINIO_BUCKET = os.getenv("MINIO_BUCKET", "newbucket")
+# Browser-reachable MinIO endpoint used ONLY for signing presigned URLs.
+# The service endpoint above is compose-internal (minio:9000) and does not
+# resolve in browsers, so signing with it yields broken images everywhere
+# (gallery, lightbox, <picture> sources). Point this at a URL the browser
+# can reach (default localhost:9000 for local dev; a tunnel host or domain
+# with MINIO_PUBLIC_SECURE=true in deployed setups).
+MINIO_PUBLIC_ENDPOINT = os.getenv("MINIO_PUBLIC_ENDPOINT", "localhost:9000")
+MINIO_PUBLIC_SECURE = os.getenv("MINIO_PUBLIC_SECURE", "false").lower() == "true"
 
 # AWS S3 Configuration (fallback)
 AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")
@@ -144,6 +152,21 @@ def startup_db_client():
         app.state.minio_client = mc
     except Exception:
         app.state.minio_client = None
+    # Presign-only client for browser-reachable URLs. No connection test:
+    # presigning is offline HMAC, and the public hostname may not resolve
+    # from inside the container. Region is pinned so no metadata lookup
+    # is attempted.
+    try:
+        app.state.minio_presign_client = Minio(
+            MINIO_PUBLIC_ENDPOINT,
+            access_key=MINIO_ACCESS_KEY,
+            secret_key=MINIO_SECRET_KEY,
+            secure=MINIO_PUBLIC_SECURE,
+            region=os.getenv("MINIO_REGION", "us-east-1"),
+        )
+    except Exception as e:
+        print(f"WARNING: bad MINIO_PUBLIC_ENDPOINT ({e}); signing with service endpoint")
+        app.state.minio_presign_client = None
 
     # initialize AWS S3 client (fallback)
     try:
@@ -628,8 +651,14 @@ def list_images():
     def signed_url_for(obj_name: str, prefer_s3: bool, cache_suffix: str = ""):
         """Tier-aware presigned URL with Redis cache. Never raises: None on
         any failure (missing object, unreachable store, cache error)."""
+        from urllib.parse import urlparse
+
         r = getattr(app.state, "redis", None)
         minio_client = getattr(app.state, "minio_client", None)
+        # Sign with the browser-reachable endpoint; the service client only
+        # probes existence. Falls back to the service client if the
+        # presign client failed to construct.
+        presign_client = getattr(app.state, "minio_presign_client", None) or minio_client
         s3_client = getattr(app.state, "s3_client", None)
         url = None
         try:
@@ -643,7 +672,18 @@ def list_images():
             except Exception:
                 url = None
         if url:
-            return url
+            # Drop cached URLs signed for a different host (e.g. the old
+            # compose-internal endpoint from before MINIO_PUBLIC_ENDPOINT).
+            try:
+                public_host = urlparse(
+                    "//" + os.getenv("MINIO_PUBLIC_ENDPOINT", MINIO_ENDPOINT)
+                ).hostname
+                if urlparse(url).hostname != public_host:
+                    url = None
+                else:
+                    return url
+            except Exception:
+                return url
         # compute signed URL (tier-aware order; fall back to the other store)
         try:
             object_exists_in_minio = False
@@ -664,6 +704,7 @@ def list_images():
                 except Exception:
                     object_exists_in_s3 = False
 
+            signer = presign_client or minio_client
             if prefer_s3:
                 if s3_client and object_exists_in_s3:
                     url = s3_client.generate_presigned_url(
@@ -674,13 +715,13 @@ def list_images():
                         },
                         ExpiresIn=3600,
                     )
-                elif minio_client and object_exists_in_minio:
-                    url = minio_client.presigned_get_object(
+                elif minio_client and object_exists_in_minio and signer:
+                    url = signer.presigned_get_object(
                         MINIO_BUCKET, obj_name, expires=timedelta(hours=1)
                     )
             else:
-                if minio_client and object_exists_in_minio:
-                    url = minio_client.presigned_get_object(
+                if minio_client and object_exists_in_minio and signer:
+                    url = signer.presigned_get_object(
                         MINIO_BUCKET, obj_name, expires=timedelta(hours=1)
                     )
                 elif s3_client and object_exists_in_s3:

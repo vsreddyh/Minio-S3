@@ -36,6 +36,9 @@ services:
       # MinIO Configuration
       - MINIO_ENDPOINT=minio:9000
       - MINIO_ENDPOINT1=http://minio:9000
+      # Browser-facing MinIO endpoint used only for signing presigned URLs
+      - MINIO_PUBLIC_ENDPOINT=${MINIO_PUBLIC_ENDPOINT:-localhost:9000}
+      - MINIO_PUBLIC_SECURE=${MINIO_PUBLIC_SECURE:-false}
       - MINIO_ACCESS_KEY=${MINIO_ROOT_USER}
       - MINIO_SECRET_KEY=${MINIO_ROOT_PASSWORD}
       - MINIO_BUCKET=${MINIO_BUCKET}
@@ -102,9 +105,9 @@ services:
     volumes:
       - redis_data:/data
 
-  # MinIO service - using official MinIO image
+  # MinIO service (Chainguard image: minio/minio was removed from Docker Hub)
   minio:
-    image: minio/minio:latest
+    image: cgr.dev/chainguard/minio:latest
     restart: always
     ports:
       - "9000:9000"

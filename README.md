@@ -64,7 +64,9 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   then deleted); anonymous viewers are prompted to sign in instead of
   toggling, so nothing is stored for them. Cards render a
   `<picture>` element with the WebP `variant_url` source and original-format
-  `<img>` fallback.
+  `<img>` fallback. Clicking a card opens a floating preview (lightbox)
+  with a like button and share links (copy link, native share, X,
+  WhatsApp); Esc or backdrop click closes it.
   Sort toggle: Recent (newest first) vs Top (likes desc, views break ties —
   a UI ordering, not the worker's decayed tiering score). All calls use
   the build-time `VITE_API_BASE_URL`, so tunnel URLs work unmodified.
