@@ -55,8 +55,10 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   limiter is Redis-backed: while Redis is down a per-process fallback applies
   and the effective limit multiplies by worker count (degraded mode only).
 - Gallery (`frontend/src/components/MasonryGrid.jsx`): heart button on each
-  card with live count — optimistic increment, rollback on API error, liked
-  state in `localStorage` per viewer (until sign-in, #14). Cards render a
+  card with live count — optimistic increment, rollback on API error. Liked
+  state and bearer token persist per signed-in user in `localStorage`
+  (`minios3:liked:<username>`, one-time carry-over from the pre-auth key,
+  then deleted); anonymous viewers get a per-browser `:anon` set. Cards render a
   `<picture>` element with the WebP `variant_url` source and original-format
   `<img>` fallback.
   Sort toggle: Recent (newest first) vs Top (likes desc, views break ties —
@@ -64,7 +66,8 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   the build-time `VITE_API_BASE_URL`, so tunnel URLs work unmodified.
 - `POST /auth/register` / `POST /auth/login` (username 3-32 chars
   `[A-Za-z0-9_-]`, password 8+ chars, argon2-hashed) return a bearer JWT
-  (`JWT_SECRET` from env so restarts don't invalidate tokens; long-lived
+  (`JWT_SECRET` from env — set it so restarts don't invalidate tokens;
+  unset means a random per-boot secret with a loud warning; long-lived
   `JWT_EXPIRY_HOURS`, default 720). The gallery prompts anonymous likers
   to sign in; the token persists in `localStorage` across refreshes.
 - `GET /health` pings all four backing services. Overall status is `degraded`

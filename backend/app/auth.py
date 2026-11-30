@@ -17,14 +17,26 @@ JWT_EXPIRY_ENV = "JWT_EXPIRY_HOURS"
 DEFAULT_EXPIRY_HOURS = 24 * 30
 
 _secret_cache: dict = {}
+_secret_warned: dict = {"short": False}
 
 
 def get_jwt_secret() -> str:
-    """Configured secret, or a generated ephemeral one (dev only)."""
+    """Configured secret, else a generated per-boot one (dev only).
+
+    An empty/unset secret means outstanding tokens die with the process:
+    set JWT_SECRET in production. Short (<32 char) secrets also warn,
+    since HS256 strength is the secret.
+    """
     if "secret" not in _secret_cache:
         configured = os.getenv(JWT_SECRET_ENV, "")
         if configured:
             _secret_cache["secret"] = configured
+            if len(configured) < 32 and not _secret_warned["short"]:
+                _secret_warned["short"] = True
+                print(
+                    f"WARNING: {JWT_SECRET_ENV} is short (<32 chars); "
+                    "use a long random value in production."
+                )
         else:
             _secret_cache["secret"] = secrets.token_hex(32)
             print(

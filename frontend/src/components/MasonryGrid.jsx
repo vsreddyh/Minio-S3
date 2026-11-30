@@ -21,10 +21,17 @@ const loadLiked = (username) => {
         return new Set(arr.filter((x) => typeof x === 'string' && x));
       }
     }
-    // One-time carry-over from the pre-auth global key.
+    // One-time carry-over from the pre-auth global key: migrate it to the
+    // first signed-in account, then delete it so later accounts on a
+    // shared browser don't inherit someone else's hearts.
     if (username) {
       const legacy = localStorage.getItem('minios3:liked');
       if (legacy) {
+        try {
+          localStorage.removeItem('minios3:liked');
+        } catch {
+          // Ignore storage errors; worst case the next account carries over.
+        }
         const arr = JSON.parse(legacy);
         if (Array.isArray(arr)) {
           const carried = new Set(arr.filter((x) => typeof x === 'string' && x));

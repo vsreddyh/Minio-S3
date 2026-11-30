@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from pymongo import MongoClient
-from pymongo.errors import ServerSelectionTimeoutError
+from pymongo.errors import DuplicateKeyError, ServerSelectionTimeoutError
 from minio import Minio
 from minio.error import S3Error
 from fastapi import UploadFile, File, Form, status
@@ -1191,8 +1191,9 @@ def register_user(body: RegisterIn):
         raise HTTPException(status_code=503, detail="Database not available")
     try:
         existing = app.state.db.users.find_one({"username": body.username})
-    except Exception:
-        existing = None
+    except Exception as e:
+        print(f"user lookup failed for {body.username!r}: {e}")
+        raise HTTPException(status_code=503, detail="Database not available")
     if existing is not None:
         raise HTTPException(status_code=409, detail="Username is taken")
     try:
@@ -1203,9 +1204,12 @@ def register_user(body: RegisterIn):
                 "createdAt": datetime.utcnow(),
             }
         )
-    except Exception as e:
-        # Most likely a duplicate-username race on the unique index.
+    except DuplicateKeyError:
+        # Lost a same-username race on the unique index.
         raise HTTPException(status_code=409, detail="Username is taken")
+    except Exception as e:
+        print(f"user insert failed for {body.username!r}: {e}")
+        raise HTTPException(status_code=503, detail="Database not available")
     return TokenOut(username=body.username, token=auth.create_token(body.username))
 
 
@@ -1216,8 +1220,9 @@ def login_user(body: LoginIn):
         raise HTTPException(status_code=503, detail="Database not available")
     try:
         doc = app.state.db.users.find_one({"username": body.username})
-    except Exception:
-        doc = None
+    except Exception as e:
+        print(f"user lookup failed for {body.username!r}: {e}")
+        raise HTTPException(status_code=503, detail="Database not available")
     if doc is None or not auth.verify_password(
         doc.get("password_hash"), body.password
     ):

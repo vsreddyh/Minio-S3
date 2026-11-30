@@ -1693,3 +1693,73 @@ def test_upload_mislabeled_webp_keeps_original(healthy_state):
     assert doc["bytes_saved"] == 0
     # Original bytes intact under the original name; nothing overwritten.
     assert store.buckets["newbucket"][doc["name"]] == jpg
+
+
+class BoomImages(FakeCollection):
+    def find_one(self, filt=None, proj=None):
+        raise RuntimeError("mongo timeout")
+
+
+class BoomInsertCollection(FakeCollection):
+    def __init__(self, exc):
+        super().__init__([])
+        self._exc = exc
+
+    def insert_one(self, doc):
+        raise self._exc
+
+
+def test_register_db_lookup_failure_is_503(healthy_state):
+    main.app.state.db = FakeDB([])
+    main.app.state.db.users = BoomImages([])
+
+    with pytest.raises(HTTPException) as exc:
+        main.register_user(main.RegisterIn(username="xena", password="password123"))
+    assert exc.value.status_code == 503
+
+
+def test_register_insert_failure_is_503(healthy_state):
+    from pymongo.errors import DuplicateKeyError
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.users = BoomInsertCollection(RuntimeError("timeout"))
+    with pytest.raises(HTTPException) as exc:
+        main.register_user(main.RegisterIn(username="xena", password="password123"))
+    assert exc.value.status_code == 503
+
+    main.app.state.db.users = BoomInsertCollection(
+        DuplicateKeyError("duplicate key")
+    )
+    with pytest.raises(HTTPException) as exc:
+        main.register_user(main.RegisterIn(username="yara", password="password123"))
+    assert exc.value.status_code == 409
+
+
+def test_login_db_failure_is_503(healthy_state):
+    main.app.state.db = FakeDB([])
+    main.app.state.db.users = BoomImages([])
+
+    with pytest.raises(HTTPException) as exc:
+        main.login_user(main.LoginIn(username="xena", password="password123"))
+    assert exc.value.status_code == 503
+
+
+def test_jwt_secret_empty_generates_ephemeral(monkeypatch, capsys):
+    monkeypatch.delenv("JWT_SECRET", raising=False)
+    main.auth._secret_cache.clear()
+    main.auth._secret_warned["short"] = False
+
+    secret = main.auth.get_jwt_secret()
+    assert len(secret) == 64
+    assert "not set" in capsys.readouterr().out
+    # Cached: same value, no second warning.
+    assert main.auth.get_jwt_secret() == secret
+
+
+def test_jwt_secret_short_warns_but_used(monkeypatch, capsys):
+    monkeypatch.setenv("JWT_SECRET", "short")
+    main.auth._secret_cache.clear()
+    main.auth._secret_warned["short"] = False
+
+    assert main.auth.get_jwt_secret() == "short"
+    assert "short" in capsys.readouterr().out.lower()
