@@ -19,15 +19,17 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   on the first upload.
 - `GET /images` resolves each image to a presigned URL: Redis → tier-aware
   store (`hot` images S3 first, otherwise MinIO first, 1h URLs) → fallback
-  store, then caches in Redis. There is no pagination: every document is
-  returned. `object_url` is `null` when the object can't be resolved from
-  the reachable stores right now — missing, or a store unreachable or
+  store, then caches in Redis. There is no pagination: every addressable
+  document is returned (docs with an unusable `name`/`createdAt` are skipped
+  loudly — they stay invisible to the API but the tiering worker still
+  scores them). `object_url` is `null` when the object can't be resolved
+  from the reachable stores right now — missing, or a store unreachable or
   unconfigured — and that does not fail the rest of the listing. (A cached
   URL from before an outage may still be served; nulls are never cached.)
 - `GET /images/file/{name}` streams the object bytes — MinIO first, S3
   fallback. 404 when the object is provably in neither store; 500 when a
-  MinIO outage can't be compensated by S3; 503 when no storage backend is
-  available.
+  MinIO outage can't be compensated by S3; 503 when a needed store can't
+  be verified or no storage backend is available at all.
 - `POST /images/{name}/view` records a real display (202 for known images —
   404 for unknown names — and never 5xx): the
   gallery fires it once per image per page-load via IntersectionObserver
@@ -114,6 +116,9 @@ The tests mock the backing services and do not require Docker.
   humans into one identity.
 - MongoDB, MinIO, S3, and Redis clients silently degrade to `None` when they are
   unreachable; the API still starts and `/health` shows which service is down.
-- The frontend shows a broken image if `object_url` is `null` (object in
-  neither store — only possible if it was deleted out-of-band, since the
-  tiering worker never purges MinIO).
+- The frontend shows a broken image if `object_url` is `null`. That means
+  the object can't be resolved from the reachable stores right now — check
+  `/health` first: during a store blip copies usually still exist. A `null`
+  that persists with all backends healthy means the object is in neither
+  store (only possible if deleted out-of-band, since the tiering worker
+  never purges MinIO).

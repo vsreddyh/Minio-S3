@@ -716,7 +716,8 @@ def get_image_file(name: str):
     unconfigured S3 counts as lacking it — nothing of ours could be
     there). 503 when a needed store can't be verified (never connected
     or errored opaquely). 500 when a MinIO mid-request failure can't be
-    compensated by S3; 503 when no storage backend is available at all.
+    compensated by S3; 503 when a needed store can't be verified or no
+    storage backend is available at all.
     """
     minio_client = getattr(app.state, "minio_client", None)
     s3_client = getattr(app.state, "s3_client", None)
