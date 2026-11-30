@@ -1,9 +1,9 @@
 # MinIO-S3 — Cost-Optimized Image Ingestion Pipeline
 
 Uploads hit self-hosted MinIO for fast, bursty ingest; a nightly worker scores
-engagement and copies hot images to AWS S3 (cold tail stays MinIO-only).
-Reads go through short-lived presigned URLs cached in Redis. Metadata lives
-in MongoDB.
+engagement and copies hot images to AWS S3 (hot-copy store; cold tail stays
+MinIO-only). Reads go through short-lived presigned URLs cached in Redis.
+Metadata lives in MongoDB.
 
 ## Architecture
 
@@ -11,18 +11,19 @@ in MongoDB.
 React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
                                      ├──► MongoDB (image index)
                                      ├──► Redis (cached signed URLs, 55 min TTL)
-                                     └──► AWS S3 (nightly mirror, cold store)
+                                     └──► AWS S3 (hot-copy store, nightly tiering)
 ```
 
 - `POST /images/upload` stores bytes in MinIO (uuid-hex object names) + metadata
   in MongoDB (`backend/app/main.py`). The MinIO bucket is created automatically
   on the first upload.
-- `GET /images` resolves each image to a presigned URL: Redis → MinIO (1h URL)
-  → S3 fallback, then caches in Redis. There is no pagination: every document is
+- `GET /images` resolves each image to a presigned URL: Redis → tier-aware
+  store (`hot` images S3 first, otherwise MinIO first, 1h URLs) → fallback
+  store, then caches in Redis. There is no pagination: every document is
   returned. `object_url` is `null` when an object exists in neither store, and
   that does not fail the rest of the listing.
-- `GET /images/file/{name}` streams the object bytes from MinIO only (404 when
-  the object is missing).
+- `GET /images/file/{name}` streams the object bytes — MinIO first, S3
+  fallback (404 only when the object is in neither store).
 - `POST /images/{name}/view` records a real display (202 for known images —
   404 for unknown names — and never 5xx): the
   gallery fires it once per image per page-load via IntersectionObserver
@@ -52,9 +53,10 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   converges placement with hysteresis: score ≥ `TIER_PROMOTE` → `hot`
   (copied to S3, served S3-first); score < `TIER_DEMOTE` → `cold` (S3 copy
   deleted, MinIO only); in between keeps placement (`s3` = S3 copy kept,
-  served MinIO-first). MinIO is never deleted from, so no object ends up
-  in neither store; changed placements invalidate `signedurl:<obj>` in
-  Redis. `tier` + `score` are stored on each doc and visible in
+  served MinIO-first). The worker never deletes from MinIO itself, so
+  nothing it places ends up with no copy anywhere (out-of-band deletes
+  are reported, not hidden); changed placements or tier preferences
+  invalidate `signedurl:<obj>` in Redis. `tier` + `score` are stored on each doc and visible in
   `GET /images`, which resolves hot images S3-first and the rest
   MinIO-first.
 

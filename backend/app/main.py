@@ -646,7 +646,9 @@ def list_images():
                 try:
                     minio_client.stat_object(MINIO_BUCKET, name)
                     object_exists_in_minio = True
-                except S3Error:
+                except Exception:
+                    # Missing object OR unreachable MinIO: either way MinIO
+                    # can't serve it, so fall through to the S3 check.
                     object_exists_in_minio = False
 
             object_exists_in_s3 = False
@@ -706,33 +708,83 @@ def list_images():
 
 @app.get("/images/file/{name}")
 def get_image_file(name: str):
-    """Return the image bytes by object name from MinIO only."""
+    """Return the image bytes by object name: MinIO first, S3 fallback.
+
+    The S3 fallback serves tier-`s3` survivors whose MinIO copy is gone;
+    404 only when the object is in neither store, 503 when no storage
+    backend is available at all.
+    """
     minio_client = getattr(app.state, "minio_client", None)
-    if minio_client is None:
+    s3_client = getattr(app.state, "s3_client", None)
+    if minio_client is None and s3_client is None:
         raise HTTPException(status_code=503, detail="Storage not available")
 
-    try:
-        stat = minio_client.stat_object(MINIO_BUCKET, name)
-        obj = minio_client.get_object(MINIO_BUCKET, name)
+    minio_error = None
+    if minio_client is not None:
+        try:
+            stat = minio_client.stat_object(MINIO_BUCKET, name)
+            obj = minio_client.get_object(MINIO_BUCKET, name)
 
-        def minio_stream():
-            try:
-                for chunk in obj.stream(32 * 1024):
-                    yield chunk
-            finally:
-                obj.close()
-                obj.release_conn()
+            def minio_stream():
+                try:
+                    for chunk in obj.stream(32 * 1024):
+                        yield chunk
+                finally:
+                    obj.close()
+                    obj.release_conn()
 
-        media_type = getattr(stat, "content_type", None) or "application/octet-stream"
-        headers = {"Content-Disposition": f'inline; filename="{name}"'}
-        return StreamingResponse(minio_stream(), media_type=media_type, headers=headers)
-    except S3Error as e:
-        code = getattr(e, "code", None)
-        if code in ("NoSuchKey", "NoSuchObject", "404"):
-            raise HTTPException(status_code=404, detail="Image not found")
-        raise HTTPException(status_code=500, detail=f"MinIO error: {e}")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"MinIO error: {e}")
+            media_type = getattr(stat, "content_type", None) or "application/octet-stream"
+            headers = {"Content-Disposition": f'inline; filename="{name}"'}
+            return StreamingResponse(minio_stream(), media_type=media_type, headers=headers)
+        except S3Error as e:
+            code = getattr(e, "code", None)
+            if code not in ("NoSuchKey", "NoSuchObject", "404"):
+                raise HTTPException(status_code=500, detail=f"MinIO error: {e}")
+            # else: missing in MinIO, try S3 below
+        except Exception as e:
+            # Unreachable MinIO counts as missing here iff S3 can serve;
+            # otherwise the outage still surfaces as a 500 below.
+            print(f"MinIO file read failed for {name!r}: {e}")
+            minio_error = e
+
+    if s3_client is not None:
+        try:
+            obj = s3_client.get_object(Bucket=AWS_S3_BUCKET, Key=name)
+            body = obj["Body"]
+
+            def s3_stream():
+                try:
+                    for chunk in body.iter_chunks(chunk_size=32 * 1024):
+                        yield chunk
+                finally:
+                    try:
+                        body.close()
+                    except Exception:
+                        pass
+
+            media_type = obj.get("ContentType") or "application/octet-stream"
+            headers = {"Content-Disposition": f'inline; filename="{name}"'}
+            return StreamingResponse(s3_stream(), media_type=media_type, headers=headers)
+        except HTTPException:
+            raise
+        except Exception as e:
+            if not _is_s3_not_found(e):
+                raise HTTPException(status_code=500, detail=f"S3 error: {e}")
+            # else: missing in S3 too — fall through to 404/500 below.
+
+    if minio_error is not None:
+        raise HTTPException(status_code=500, detail=f"MinIO error: {minio_error}")
+    raise HTTPException(status_code=404, detail="Image not found")
+
+
+def _is_s3_not_found(e: Exception) -> bool:
+    """Best-effort NoSuchKey detection across boto3/botocore error shapes."""
+    code = getattr(e, "code", None)
+    if code in ("NoSuchKey", "NoSuchBucket", "NoSuchObject", "404"):
+        return True
+    response = getattr(e, "response", None) or {}
+    err = response.get("Error", {}) if isinstance(response, dict) else {}
+    return err.get("Code") in ("NoSuchKey", "NoSuchBucket", "NoSuchObject", "404")
 
 
 @app.post("/images/upload", response_model=dict)

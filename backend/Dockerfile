@@ -40,9 +40,9 @@ COPY . /app1
 # Ensure cron job script is executable
 RUN chmod +x /app1/cronjob.sh
 
-# Configure cron job to run daily at 00:00 (midnight)
+# Configure cron job to run the tiering worker daily at 00:00 (midnight)
 # Using /etc/cron.d with explicit user field (root). cronjob.sh sources the
-# environment file written by the entrypoint and recreates the mc aliases.
+# environment file written by the entrypoint and runs `python3 -m app.tiering`.
 RUN echo "SHELL=/bin/bash" > /etc/cron.d/minio_sync \
  && echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" >> /etc/cron.d/minio_sync \
  && echo "0 0 * * * root /app1/cronjob.sh >> /var/log/cron.log 2>&1" >> /etc/cron.d/minio_sync \

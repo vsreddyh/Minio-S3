@@ -13,9 +13,11 @@ Placement uses hysteresis so scores hovering near a boundary don't flap:
     else, S3 copy exists        -> s3 (keep copy, serve MinIO-first)
     else                        -> cold
 
-MinIO is never deleted from: it stays the source of truth, so no object
-can end up in neither store. Redis ``signedurl:<name>`` entries are
-invalidated whenever placement changes, since the preferred store moved.
+MinIO is never deleted from by the worker: it stays the source of truth, so
+nothing the worker places ends up in neither store (out-of-band deletes
+can still strand an object — those are reported, not hidden). Redis
+``signedurl:<name>`` entries are invalidated whenever placement or the
+tier serving preference changes, since the preferred store moved.
 """
 
 import os
@@ -201,34 +203,42 @@ def run_once(db, minio_client, s3_client, redis_client, cfg: dict,
                 if s3_client is not None
                 else False
             )
+            prev_tier = d.get("tier")
             if not has_minio and not has_s3:
                 print(f"ERROR: {name!r} exists in neither store; leaving tier as-is")
                 stats["errors"] += 1
-                _store(db, name, score, None, d.get("tier"))
+                _store(db, name, score, None, prev_tier)
                 continue
             if not has_minio:
                 # S3-only survivor (MinIO copy lost): honest tier, no purge.
                 print(f"WARNING: {name!r} missing from MinIO; tiering as s3-only")
                 stats["s3_only"] += 1
                 _store(db, name, score, "s3")
+                if prev_tier != "s3":
+                    _invalidate(redis_client, name)
                 continue
             tier = decide_tier(
                 score, has_s3, cfg[TIER_PROMOTE], cfg[TIER_DEMOTE]
             )
+            moved = False
             if tier == "hot" and not has_s3:
                 if s3_client is None:
                     print(f"WARNING: {name!r} scores hot but S3 is unavailable")
                     stats["errors"] += 1
-                    _store(db, name, score, None, d.get("tier"))
+                    _store(db, name, score, None, prev_tier)
                     continue
                 _copy_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name)
-                _invalidate(redis_client, name)
                 stats["promoted"] += 1
+                moved = True
             elif tier == "cold" and has_s3:
                 s3_client.delete_object(Bucket=s3_bucket, Key=name)
-                _invalidate(redis_client, name)
                 stats["demoted"] += 1
+                moved = True
             _store(db, name, score, tier)
+            if moved or tier != prev_tier:
+                # Placement or serving preference changed: drop the cached
+                # URL, which may point at the previously preferred store.
+                _invalidate(redis_client, name)
         except Exception as e:
             print(f"ERROR: tiering failed for {name!r}: {e}")
             stats["errors"] += 1
@@ -247,6 +257,32 @@ def _store(db, name: str, score: float, tier, fallback=None) -> None:
         )
     except Exception as e:
         print(f"WARNING: could not store tier for {name!r}: {e}")
+
+
+def _redis_url() -> str:
+    """REDIS_URL, else the legacy mc-job vars, else the API default."""
+    if os.getenv("REDIS_URL"):
+        return os.environ["REDIS_URL"]
+    if (
+        os.getenv("REDIS_HOST")
+        or os.getenv("REDIS_PORT")
+        or os.getenv("REDIS_PASSWORD")
+    ):
+        host = os.getenv("REDIS_HOST", "127.0.0.1")
+        port = os.getenv("REDIS_PORT", "6379")
+        password = os.getenv("REDIS_PASSWORD", "")
+        if password:
+            return f"redis://:{password}@{host}:{port}/0"
+        return f"redis://{host}:{port}/0"
+    return "redis://:redispassword123@localhost:6379/0"
+
+
+def _aws_region() -> str:
+    return (
+        os.getenv("AWS_REGION")
+        or os.getenv("AWS_DEFAULT_REGION")
+        or "us-west-2"
+    )
 
 
 def build_clients():
@@ -285,7 +321,7 @@ def build_clients():
                 "s3",
                 aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
                 aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
-                region_name=os.getenv("AWS_REGION", "us-west-2"),
+                region_name=_aws_region(),
             )
             s3_client.list_buckets()
         except Exception as e:
@@ -296,10 +332,7 @@ def build_clients():
         s3_client = None
 
     try:
-        redis_client = redis.from_url(
-            os.getenv("REDIS_URL", "redis://:redispassword123@localhost:6379/0"),
-            decode_responses=True,
-        )
+        redis_client = redis.from_url(_redis_url(), decode_responses=True)
         redis_client.ping()
     except Exception as e:
         print(f"WARNING: Redis unreachable ({e}); URL invalidation skipped")

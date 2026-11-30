@@ -279,3 +279,47 @@ def test_minio_down_uses_s3_copy_without_promote():
     assert db.images.docs[0]["tier"] == "s3"  # S3-only read, no MinIO to copy
     assert stats["s3_only"] == 1
     assert stats["errors"] == 0
+
+def test_hot_to_s3_flip_invalidates_cache():
+    docs = [
+        {
+            "name": "warm.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 1,
+            "views": 2,
+            "last_viewed_at": datetime(2026, 1, 10),
+            "tier": "hot",
+        }
+    ]
+    db, minio, s3, redis, stats = _run(
+        docs, minio_names=("warm.png",), s3_names=("warm.png",)
+    )
+
+    assert db.images.docs[0]["tier"] == "s3"
+    assert (stats["promoted"], stats["demoted"]) == (0, 0)
+    # Preference flipped S3-first -> MinIO-first: stale URL must go.
+    assert "signedurl:warm.png" in redis.deleted
+
+
+def test_redis_url_prefers_explicit_then_legacy(monkeypatch):
+    monkeypatch.setenv("REDIS_URL", "redis://:pw@h:1/0")
+    assert tiering._redis_url() == "redis://:pw@h:1/0"
+
+    monkeypatch.delenv("REDIS_URL")
+    monkeypatch.setenv("REDIS_HOST", "rhost")
+    monkeypatch.setenv("REDIS_PORT", "6380")
+    monkeypatch.setenv("REDIS_PASSWORD", "secret")
+    assert tiering._redis_url() == "redis://:secret@rhost:6380/0"
+
+    monkeypatch.delenv("REDIS_PASSWORD")
+    assert tiering._redis_url() == "redis://rhost:6380/0"
+
+
+def test_aws_region_legacy_fallback(monkeypatch):
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    assert tiering._aws_region() == "us-west-2"
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-1")
+    assert tiering._aws_region() == "eu-west-1"
+    monkeypatch.setenv("AWS_REGION", "ap-south-1")
+    assert tiering._aws_region() == "ap-south-1"
