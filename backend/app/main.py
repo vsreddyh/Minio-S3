@@ -295,8 +295,9 @@ def _ensure_upload_index(db) -> bool:
     """Unique sparse index on original_sha256 for upload dedup.
 
     Sparse: legacy docs without the field don't collide with each other.
-    Best-effort with a loud warning; uploads stay open even if it can't
-    be created (frictionless ingestion wins over a tiny race window).
+    Retried on every upload until it sticks; uploads proceed regardless
+    (frictionless ingestion wins over a temporarily open race window —
+    leftovers converge via python3 -m app.sha256_backfill).
     """
     if db is None:
         return False
@@ -307,7 +308,7 @@ def _ensure_upload_index(db) -> bool:
     except Exception as e:
         print(
             f"WARNING: could not create images.original_sha256 index ({e}); "
-            "duplicate uploads may occasionally slip through until Mongo is reachable"
+            "uploads continue without dedup protection until it exists"
         )
         return False
     _upload_index_ready["images"] = True
@@ -1115,14 +1116,7 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
             content={"detail": f"MinIO error: {e}"},
         )
 
-    # pick a safe object name
-    ext = ""
-    if "." in file.filename:
-        ext = file.filename.split(".")[-1]
-    obj_name = f"{uuid4().hex}.{ext}" if ext else uuid4().hex
-
-    # read bytes and check for a byte-identical upload first: duplicates
-    # return the canonical doc instead of storing another copy.
+    # read bytes and check for a byte-identical upload first.
     body = await file.read()
     digest = hashlib.sha256(body).hexdigest()
     try:
@@ -1133,12 +1127,41 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"detail": "Database not available"},
         )
+    heal = False
     if existing is not None:
-        created = existing.get("createdAt")
-        return {
-            "name": existing["name"],
-            "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
-        }
+        try:
+            minio_client.stat_object(MINIO_BUCKET, existing["name"])
+            created = existing.get("createdAt")
+            return {
+                "name": existing["name"],
+                "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
+            }
+        except S3Error as e:
+            if _s3_error_code(e) not in _MISSING_S3_CODES:
+                # Unverifiable, not missing: hand back the canonical doc;
+                # the next upload retries the heal.
+                print(f"WARNING: cannot verify canonical object for re-upload: {e}")
+                created = existing.get("createdAt")
+                return {
+                    "name": existing["name"],
+                    "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
+                }
+            print(f"canonical object for re-uploaded bytes is gone; healing {existing['name']!r} in place")
+            obj_name = existing["name"]
+            heal = True
+        except Exception as e:
+            print(f"WARNING: cannot verify canonical object for re-upload: {e}")
+            created = existing.get("createdAt")
+            return {
+                "name": existing["name"],
+                "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
+            }
+    else:
+        # pick a safe object name for a genuinely new upload
+        ext = ""
+        if "." in file.filename:
+            ext = file.filename.split(".")[-1]
+        obj_name = f"{uuid4().hex}.{ext}" if ext else uuid4().hex
     try:
         minio_client.put_object(
             MINIO_BUCKET,
@@ -1176,6 +1199,29 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
             variant_info = variants.select_variant(obj_name, body, None)
 
     created_dt = datetime.utcnow()
+
+    if heal:
+        # Re-upload of bytes whose canonical object went missing: bytes are
+        # restored under the same names; engagement history untouched.
+        try:
+            app.state.db.images.update_one(
+                {"name": obj_name},
+                {
+                    "$set": {
+                        "variant": variant_info["variant"],
+                        "variant_bytes": variant_info["variant_bytes"],
+                        "original_bytes": variant_info["original_bytes"],
+                        "bytes_saved": variant_info["bytes_saved"],
+                    }
+                },
+            )
+        except Exception as e:
+            print(f"WARNING: heal metadata update failed for {obj_name!r}: {e}")
+        created = existing.get("createdAt")
+        return {
+            "name": obj_name,
+            "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
+        }
 
     # persist metadata in MongoDB and return result
     doc = {

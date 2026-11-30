@@ -19,8 +19,9 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   on the first upload. Byte-identical uploads are deduped by SHA-256
   (`original_sha256`, sparse-unique indexed): re-uploading the same bytes
   returns the canonical object instead of storing another copy. Upgrading
-  an existing DB: backfill hashes once with
-  `docker compose exec backend python3 -m app.sha256_backfill`. Photographic uploads also yield a WebP variant
+  an existing DB: backfill hashes and converge any legacy duplicates with
+  `docker compose exec backend python3 -m app.sha256_backfill` (merges
+  engagement, deletes unreferenced copies). Photographic uploads also yield a WebP variant
   (`<stem>.webp`, `WEBP_QUALITY`, default 80) stored alongside the original
   when it is smaller; `variant` + `bytes_saved` are tracked per doc.
 - `GET /images` resolves each image to a presigned URL: Redis → tier-aware

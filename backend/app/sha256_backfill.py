@@ -6,9 +6,13 @@ Usage (inside the backend container, which already carries the env):
 
 Walks image docs missing ``original_sha256``, streams each object from
 MinIO, and stores its SHA-256. Objects gone from MinIO are left unhashed
-(they simply won't dedup until re-uploaded). Prints a summary and exits
-nonzero on errors. Safe to re-run: docs that already have a hash are
-skipped. Idempotent and read-only except for the $set.
+(they simply won't dedup until re-uploaded).
+
+Identical bytes under two docs are converged, not duplicated: the first
+doc keeps the hash and absorbs the other's engagement (union of likers,
+summed views); the duplicate doc is deleted along with its unreferenced
+MinIO objects (and S3 copies when reachable). Safe to re-run; already
+hashed docs are skipped. Prints a summary and exits nonzero on errors.
 """
 
 import hashlib
@@ -16,25 +20,89 @@ import os
 import sys
 
 
-def backfill_missing_hashes(db, minio_client, bucket: str) -> dict:
-    """Hash every imageless-hash doc. Returns run stats; never raises."""
-    stats = {"scanned": 0, "hashed": 0, "already": 0, "missing_objects": 0, "errors": 0}
+def _doc_variant(doc):
+    variant = doc.get("variant")
+    return variant if isinstance(variant, str) and variant else None
+
+
+def _merge_into_keeper(db, keeper_name, dup, minio_client, minio_bucket,
+                       s3_client, s3_bucket, stats):
+    """Fold a duplicate doc's engagement into the keeper and delete the
+    duplicate's doc + unreferenced bytes. Best-effort per step; errors
+    are logged and counted, never raised."""
+    keeper = db.images.find_one({"name": keeper_name})
+    if keeper is None:
+        return False
+    voters = set(keeper.get("liked_by") or []) | set(dup.get("liked_by") or [])
+    voters = sorted(v for v in voters if isinstance(v, str))
+    try:
+        views = int(keeper.get("views") or 0) + int(dup.get("views") or 0)
+    except (TypeError, ValueError):
+        views = int(keeper.get("views") or 0)
+    try:
+        db.images.update_one(
+            {"name": keeper_name},
+            {"$set": {"liked_by": voters, "likes": len(voters), "views": max(views, 0)}},
+        )
+    except Exception as e:
+        print(f"ERROR: could not merge engagement into {keeper_name!r}: {e}")
+        stats["errors"] += 1
+        return False
+    for obj_name in [dup.get("name"), _doc_variant(dup)]:
+        if not obj_name:
+            continue
+        try:
+            minio_client.remove_object(minio_bucket, obj_name)
+        except Exception as e:
+            print(f"WARNING: minio delete failed for {obj_name!r}: {e}")
+        if s3_client is not None and s3_bucket:
+            try:
+                s3_client.delete_object(Bucket=s3_bucket, Key=obj_name)
+            except Exception as e:
+                print(f"WARNING: s3 delete failed for {obj_name!r}: {e}")
+    try:
+        db.images.delete_one({"name": dup.get("name")})
+    except Exception as e:
+        print(f"ERROR: could not delete duplicate doc {dup.get('name')!r}: {e}")
+        stats["errors"] += 1
+        return False
+    return True
+
+
+def backfill_missing_hashes(db, minio_client, minio_bucket: str,
+                            s3_client=None, s3_bucket=None) -> dict:
+    """Hash every hashless doc; converge byte-identical duplicates.
+
+    Tracks digests seen this run so reverse-order runs (no unique index
+    yet) converge too, instead of merely erroring on the second $set.
+    Returns run stats; never raises.
+    """
+    stats = {
+        "scanned": 0,
+        "hashed": 0,
+        "already": 0,
+        "missing_objects": 0,
+        "merged": 0,
+        "errors": 0,
+    }
     try:
         docs = list(db.images.find({}, {"_id": 0}))
     except Exception as e:
         print(f"ERROR: cannot list images: {e}")
         stats["errors"] += 1
         return stats
+    seen = {}
     for d in docs:
         name = d.get("name")
         if not isinstance(name, str) or not name:
             continue
         stats["scanned"] += 1
         if d.get("original_sha256"):
+            seen.setdefault(d["original_sha256"], name)
             stats["already"] += 1
             continue
         try:
-            obj = minio_client.get_object(bucket, name)
+            obj = minio_client.get_object(minio_bucket, name)
             try:
                 digest = hashlib.sha256(obj.read()).hexdigest()
             finally:
@@ -47,6 +115,13 @@ def backfill_missing_hashes(db, minio_client, bucket: str) -> dict:
             print(f"WARNING: object missing for {name!r}; leaving unhashed")
             stats["missing_objects"] += 1
             continue
+        keeper = seen.get(digest)
+        if keeper is not None and keeper != name:
+            if _merge_into_keeper(db, keeper, d, minio_client, minio_bucket,
+                                  s3_client, s3_bucket, stats):
+                stats["merged"] += 1
+            continue
+        seen.setdefault(digest, name)
         try:
             db.images.update_one(
                 {"name": name}, {"$set": {"original_sha256": digest}}
@@ -74,17 +149,33 @@ def build_clients():
         secure=False,
     )
     minio_client.list_buckets()
-    return db, minio_client
+    s3_client = None
+    if os.getenv("AWS_ACCESS_KEY_ID") and os.getenv("AWS_SECRET_ACCESS_KEY"):
+        try:
+            import boto3
+
+            s3_client = boto3.client(
+                "s3",
+                aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
+                aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
+                region_name=os.getenv("AWS_REGION", "us-west-2"),
+            )
+            s3_client.list_buckets()
+        except Exception as e:
+            print(f"WARNING: S3 unreachable, skipping S3 cleanup: {e}")
+            s3_client = None
+    return db, minio_client, s3_client
 
 
 def main() -> int:
     try:
-        db, minio_client = build_clients()
+        db, minio_client, s3_client = build_clients()
     except Exception as e:
-        print(f"ERROR: services unreachable, aborting: {e}")
+        print(f"ERROR: services unreachable, aborting backfill: {e}")
         return 2
     stats = backfill_missing_hashes(
-        db, minio_client, os.getenv("MINIO_BUCKET", "newbucket")
+        db, minio_client, os.getenv("MINIO_BUCKET", "newbucket"),
+        s3_client, os.getenv("AWS_S3_BUCKET", "minioands3"),
     )
     print(f"sha256 backfill done: {stats}")
     return 0 if stats["errors"] == 0 else 1
