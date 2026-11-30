@@ -22,7 +22,12 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
 - `GET /images` resolves each image to a presigned URL: Redis → tier-aware
   store (`hot` images S3 first, otherwise MinIO first, 1h URLs) → fallback
   store, then caches in Redis. `variant_url` carries the presigned WebP for
-  `<picture>` sources (None when no variant). There is no pagination: every addressable
+  `<picture>` sources (None when no variant). MinIO URLs are signed for the
+  browser-reachable `MINIO_PUBLIC_ENDPOINT` (default `localhost:9000`;
+  plain host:port, no scheme — `https` comes from `MINIO_PUBLIC_SECURE=true`;
+  point it at the tunnel host/domain in deployed setups), falling back to
+  the service endpoint only if the presign client fails to construct
+  (check logs). There is no pagination: every addressable
   document is returned (docs with an unusable `name` are skipped loudly by
   both the API and the worker; docs with a bad `createdAt` but a usable
   `name` are skipped by the API yet still scored by the worker, which falls
@@ -61,7 +66,9 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   then deleted); anonymous viewers are prompted to sign in instead of
   toggling, so nothing is stored for them. Cards render a
   `<picture>` element with the WebP `variant_url` source and original-format
-  `<img>` fallback.
+  `<img>` fallback. Clicking a card opens a floating preview (lightbox)
+  with a like button and share links (copy link, native share, X,
+  WhatsApp); Esc or backdrop click closes it.
   Sort toggle: Recent (newest first) vs Top (likes desc, views break ties —
   a UI ordering, not the worker's decayed tiering score). All calls use
   the build-time `VITE_API_BASE_URL`, so tunnel URLs work unmodified.
@@ -90,7 +97,10 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   are reported, not hidden); changed placements or tier preferences
   invalidate `signedurl:<obj>` in Redis. `tier` + `score` are stored on each doc and visible in
   `GET /images`, which resolves hot images S3-first and the rest
-  MinIO-first.
+  MinIO-first. Score decay still demotes tiers in metadata without AWS
+  credentials (hot scores keep their tier since there is nothing to copy
+  to); actual S3 copies are never deleted until credentials return, at
+  which point the next run converges and cleans up.
 
 ## Run (Docker Compose)
 
@@ -112,7 +122,7 @@ Use a browser-reachable URL (the default `http://localhost:8000`), not the
 compose-internal `backend:8000` hostname.
 
 Services: `frontend`, `backend` (`vsreddyh/minios3backend`), `mongo:noble`,
-`redis:latest`, `minio/minio:latest` — see `docker-compose.yml`.
+`redis:latest`, `minio` via `cgr.dev/chainguard/minio:latest` — see `docker-compose.yml`.
 The backend needs MinIO/S3 bucket env (see `.env.example`) and optionally
 AWS credentials for hot promotion and S3 reads; without them everything
 stays MinIO-only.

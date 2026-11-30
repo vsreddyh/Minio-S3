@@ -1,6 +1,7 @@
 import React, {useEffect, useMemo, useState, useRef, useImperativeHandle, forwardRef} from 'react';
 import Masonry from 'react-masonry-css';
 import { API_BASE_URL } from '../config';
+import Lightbox from './Lightbox';
 import './MasonryGrid.css';
 
 // localStorage keys for the signed-in viewer (per-user liked sets + bearer
@@ -79,6 +80,12 @@ const MasonryGrid = forwardRef((props, ref) => {
   // In-flight like/unlike per image: ignores double-clicks while the
   // request runs so optimistic state can't race itself.
   const pendingRef = useRef(new Set());
+  // Floating preview: image name, looked up live from `images` so the
+  // like count never goes stale after a toggle.
+  const [lightboxName, setLightboxName] = useState(null);
+  const lightboxImg = lightboxName
+    ? images.find((it) => it.name === lightboxName) || null
+    : null;
 
   const fetchImages = async () => {
     setLoading(true);
@@ -296,7 +303,7 @@ const MasonryGrid = forwardRef((props, ref) => {
       {visibleImages.map((img, idx) => {
         const liked = likedSet.has(img.name);
         return (
-        <div key={img.name || idx} className="masonry-item masonry-view" data-name={img.name}>
+        <div key={img.name || idx} className="masonry-item masonry-view" data-name={img.name} onClick={() => setLightboxName(img.name)} role="button" tabIndex={0} aria-label={`Open preview of ${img.alt || img.name || `image-${idx}`}`} onKeyDown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setLightboxName(img.name); } }}>
           <picture>
             {img.variant_url && (
               <source srcSet={img.variant_url} type="image/webp" />
@@ -325,6 +332,14 @@ const MasonryGrid = forwardRef((props, ref) => {
         );
       })}
     </Masonry>
+      {lightboxImg && (
+        <Lightbox
+          img={lightboxImg}
+          liked={likedSet.has(lightboxImg.name)}
+          onToggleLike={toggleLike}
+          onClose={() => setLightboxName(null)}
+        />
+      )}
     </div>
   );
 });

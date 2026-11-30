@@ -16,17 +16,19 @@ uvicorn app.main:app --reload --port 8000
 ```
 
 The API expects MongoDB, MinIO, and Redis to be reachable. AWS credentials are
-optional: without them hot promotion plus the S3 read paths are skipped —
-everything is served MinIO-only, new promotions are skipped, and existing
-`hot` tiers persist until S3 returns (decayed scores resume demoting once S3 is reachable) — but the
-service and the nightly tiering run still work and `/health` reports the
-missing pieces. The nightly job is `python3 -m app.tiering` via `cronjob.sh`
-(00:00): it scores engagement and converges placement with hysteresis —
-see `TIER_*` below.
+optional: without them the S3 read paths are skipped and everything is
+served MinIO-only. The nightly job still scores every image; hot scores
+keep their tier (nothing to copy to) while decayed scores demote in
+metadata — but actual S3 copies are never deleted until credentials
+return, at which point the next run converges and cleans up. The nightly
+job is `python3 -m app.tiering` via `cronjob.sh` (00:00): it scores
+engagement and converges placement with hysteresis — see `TIER_*` below.
 
 Configuration is read from the environment (see `../.env.example`):
 `MONGO_URI`, `MONGO_DB`, `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`,
-`MINIO_SECRET_KEY`, `MINIO_BUCKET`, `AWS_ACCESS_KEY_ID`,
+`MINIO_SECRET_KEY`, `MINIO_BUCKET`, `MINIO_PUBLIC_ENDPOINT`,
+`MINIO_PUBLIC_SECURE` (browser-facing signing endpoint, plain host:port
+without scheme; defaults to `localhost:9000`/plain HTTP), `AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_S3_BUCKET`, `REDIS_URL`
 (or legacy `REDIS_HOST`/`REDIS_PORT`/`REDIS_PASSWORD`, and
 `AWS_DEFAULT_REGION` as the region fallback),

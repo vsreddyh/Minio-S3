@@ -36,6 +36,88 @@ MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "localhost:9000")
 MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
 MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minioadmin")
 MINIO_BUCKET = os.getenv("MINIO_BUCKET", "newbucket")
+# Browser-reachable MinIO endpoint used ONLY for signing presigned URLs.
+# The service endpoint above is compose-internal (minio:9000) and does not
+# resolve in browsers, so signing with it yields broken images everywhere
+# (gallery, lightbox, <picture> sources). Point this at a URL the browser
+# can reach (default localhost:9000 for local dev; a tunnel host or domain
+# with MINIO_PUBLIC_SECURE=true in deployed setups).
+MINIO_PUBLIC_ENDPOINT = os.getenv("MINIO_PUBLIC_ENDPOINT", "localhost:9000")
+# NOTE: TLS is resolved per call by _public_secure() (explicit
+# MINIO_PUBLIC_SECURE wins, else inferred from an https:// endpoint),
+# so there is deliberately no import-time MINIO_PUBLIC_SECURE constant.
+
+
+def _public_endpoint() -> str:
+    """Effective public endpoint (host:port, no scheme)."""
+    raw = os.getenv("MINIO_PUBLIC_ENDPOINT", "localhost:9000") or ""
+    raw = raw.strip()
+    if "://" in raw:
+        raw = raw.split("://", 1)[1].strip()
+    return raw or "localhost:9000"
+
+
+def _public_scheme() -> str:
+    """Scheme hint from a full-URL MINIO_PUBLIC_ENDPOINT, else ''."""
+    raw = (os.getenv("MINIO_PUBLIC_ENDPOINT", "") or "").strip().lower()
+    if raw.startswith("https://"):
+        return "https"
+    if raw.startswith("http://"):
+        return "http"
+    return ""
+
+
+def _public_secure() -> bool:
+    """TLS for presigned URLs: explicit MINIO_PUBLIC_SECURE wins, else
+    infer from an https:// endpoint (unset + plain host means http)."""
+    raw = os.getenv("MINIO_PUBLIC_SECURE")
+    if raw is not None:
+        return raw.strip().lower() == "true"
+    return _public_scheme() == "https"
+
+
+def _split_url(url: str):
+    """(scheme, host, port) with scheme/port defaults filled in."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "http").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _is_stale_cached_url(url: str) -> bool:
+    """True for MinIO URLs that no longer match the current public endpoint.
+
+    Compares scheme + host + port, so port-only rotations and http/https
+    flips re-sign instead of serving unreachable or mixed-content URLs.
+    S3 presigned URLs (amazonaws hosts) are never judged here.
+    """
+    try:
+        scheme, host, port = _split_url(url)
+    except Exception:
+        return False
+    if not host or _is_s3_host(host):
+        return False
+    try:
+        exp_scheme = "https" if _public_secure() else "http"
+        from urllib.parse import urlparse
+
+        exp = urlparse("//" + _public_endpoint())
+        exp_host = (exp.hostname or "").lower()
+        exp_port = exp.port or (443 if exp_scheme == "https" else 80)
+    except Exception:
+        return False
+    if not exp_host:
+        return False
+    return (scheme, host, port) != (exp_scheme, exp_host, exp_port)
+
+
+def _is_s3_host(host: str) -> bool:
+    return host == "s3.amazonaws.com" or host.endswith(
+        (".amazonaws.com", ".amazonaws.com.cn")
+    )
 
 # AWS S3 Configuration (fallback)
 AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")
@@ -144,6 +226,32 @@ def startup_db_client():
         app.state.minio_client = mc
     except Exception:
         app.state.minio_client = None
+    # Presign-only client for browser-reachable URLs. No connection test:
+    # presigning is offline HMAC, and the public hostname may not resolve
+    # from inside the container. Region is pinned so no metadata lookup
+    # is attempted.
+    raw_public = os.getenv("MINIO_PUBLIC_ENDPOINT", "") or ""
+    if "://" in raw_public:
+        print(
+            "WARNING: MINIO_PUBLIC_ENDPOINT should be host:port without a "
+            f"scheme; using {_public_endpoint()!r}"
+            + (
+                " with https (set MINIO_PUBLIC_SECURE=true explicitly)"
+                if _public_scheme() == "https"
+                else ""
+            )
+        )
+    try:
+        app.state.minio_presign_client = Minio(
+            _public_endpoint(),
+            access_key=MINIO_ACCESS_KEY,
+            secret_key=MINIO_SECRET_KEY,
+            secure=_public_secure(),
+            region=os.getenv("MINIO_REGION", "us-east-1"),
+        )
+    except Exception as e:
+        print(f"WARNING: bad MINIO_PUBLIC_ENDPOINT ({e}); signing with service endpoint")
+        app.state.minio_presign_client = None
 
     # initialize AWS S3 client (fallback)
     try:
@@ -630,6 +738,10 @@ def list_images():
         any failure (missing object, unreachable store, cache error)."""
         r = getattr(app.state, "redis", None)
         minio_client = getattr(app.state, "minio_client", None)
+        # Sign with the browser-reachable endpoint; the service client only
+        # probes existence. Falls back to the service client if the
+        # presign client failed to construct.
+        presign_client = getattr(app.state, "minio_presign_client", None) or minio_client
         s3_client = getattr(app.state, "s3_client", None)
         url = None
         try:
@@ -642,6 +754,11 @@ def list_images():
                 url = r.get(key)
             except Exception:
                 url = None
+        if url and _is_stale_cached_url(url):
+            # Retire URLs signed for the outdated service host (pre
+            # browser-reachable signing); S3 and current-host URLs pass
+            # through untouched.
+            url = None
         if url:
             return url
         # compute signed URL (tier-aware order; fall back to the other store)
@@ -664,6 +781,7 @@ def list_images():
                 except Exception:
                     object_exists_in_s3 = False
 
+            signer = presign_client or minio_client
             if prefer_s3:
                 if s3_client and object_exists_in_s3:
                     url = s3_client.generate_presigned_url(
@@ -674,13 +792,13 @@ def list_images():
                         },
                         ExpiresIn=3600,
                     )
-                elif minio_client and object_exists_in_minio:
-                    url = minio_client.presigned_get_object(
+                elif minio_client and object_exists_in_minio and signer:
+                    url = signer.presigned_get_object(
                         MINIO_BUCKET, obj_name, expires=timedelta(hours=1)
                     )
             else:
-                if minio_client and object_exists_in_minio:
-                    url = minio_client.presigned_get_object(
+                if minio_client and object_exists_in_minio and signer:
+                    url = signer.presigned_get_object(
                         MINIO_BUCKET, obj_name, expires=timedelta(hours=1)
                     )
                 elif s3_client and object_exists_in_s3:

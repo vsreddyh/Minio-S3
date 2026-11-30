@@ -532,7 +532,11 @@ def test_stranded_variant_retried_without_repromote():
     assert "signedurl:hot.webp:webp" in redis.deleted
 
 
-def test_hot_with_s3_down_skips_placement():
+def test_hot_with_s3_down_skips_placement(monkeypatch):
+    # Unconfigured S3 cannot hold copies: no skip (nothing unknown),
+    # hot tier kept as-is until S3 exists, score still stored.
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
     docs = [
         {
             "name": "hot.png",
@@ -546,8 +550,52 @@ def test_hot_with_s3_down_skips_placement():
     minio.put_bytes("mb", "hot.png", b"orig")
     stats = tiering.run_once(db, minio, None, FakeRedisStore(), cfg(), "mb", "sb")
 
-    # Unreachable S3 is unknown, not absent: keep tier, store score.
-    assert stats["skipped"] == 1
+    assert stats["skipped"] == 0
     assert stats["errors"] == 0
     assert db.images.docs[0]["tier"] == "s3"
     assert db.images.docs[0]["score"] == 27.0
+
+
+def test_no_creds_hot_keeps_tier_without_error(monkeypatch):
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    docs = [
+        {
+            "name": "hot.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 9,
+            "tier": "cold",
+        }
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "hot.png", b"orig")
+    stats = tiering.run_once(db, minio, None, FakeRedisStore(), cfg(), "mb", "sb")
+
+    # S3 unconfigured: placement can't converge, but that's config,
+    # not failure. Score stored, tier kept.
+    assert stats["errors"] == 0
+    assert stats["skipped"] == 0
+    assert db.images.docs[0]["score"] == 27.0
+    assert db.images.docs[0]["tier"] == "cold"
+
+
+def test_creds_but_no_client_skips_as_unknown(monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    docs = [
+        {
+            "name": "a.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 9,
+            "tier": "cold",
+        }
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "a.png", b"orig")
+    stats = tiering.run_once(db, minio, None, FakeRedisStore(), cfg(), "mb", "sb")
+
+    assert stats["skipped"] == 1
+    assert stats["errors"] == 0
+    assert db.images.docs[0]["tier"] == "cold"
