@@ -1,12 +1,13 @@
 from datetime import datetime
-from typing import Optional
+from typing import List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class Image(BaseModel):
     name: str
     createdAt: datetime
+    likes: int = 0
 
 
 class ImageOut(BaseModel):
@@ -15,3 +16,10 @@ class ImageOut(BaseModel):
     object_url: Optional[str] = None
     name: str
     createdAt: datetime
+    likes: int = 0
+
+
+class LikeResponse(BaseModel):
+    name: str
+    likes: int = Field(default=0, ge=0)
+    liked: bool = False

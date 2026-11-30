@@ -1,8 +1,9 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List
 from datetime import datetime, timedelta
 import os
+import time
 from dotenv import load_dotenv
 
 # Load environment variables from .env file
@@ -20,7 +21,7 @@ import boto3
 from botocore.exceptions import ClientError
 import redis
 
-from .schemas import Image, ImageOut
+from .schemas import Image, ImageOut, LikeResponse
 
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://admin:password123@localhost:27017")
@@ -38,6 +39,12 @@ AWS_S3_BUCKET = os.getenv("AWS_S3_BUCKET", "minioands3")
 # Redis configuration
 REDIS_URL = os.getenv("REDIS_URL", "redis://:redispassword123@localhost:6379/0")
 # print(f"AWS S3 Config: {AWS_ACCESS_KEY_ID}, {AWS_REGION}, {AWS_S3_BUCKET}")
+
+# Likes rate limit: max like/unlike actions per caller per window.
+LIKE_RATE_LIMIT = int(os.getenv("LIKE_RATE_LIMIT", "30"))
+LIKE_RATE_WINDOW_S = int(os.getenv("LIKE_RATE_WINDOW_S", "60"))
+# In-memory fallback when Redis is unavailable (per-process only).
+_like_rate_buckets: dict = {}
 
 app = FastAPI(title="minios3 Backend - FastAPI")
 
@@ -117,6 +124,53 @@ def shutdown_db_client():
     client = getattr(app.state, "mongo_client", None)
     if client:
         client.close()
+
+
+def _caller_identity(request: Request) -> str:
+    """Best-effort per-caller id pre-auth (proxy-aware IP)."""
+    forwarded = request.headers.get("x-forwarded-for") if request else None
+    if forwarded:
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    client = getattr(request, "client", None) if request else None
+    host = getattr(client, "host", None)
+    if host:
+        return host
+    return "anonymous"
+
+
+def _check_like_rate_limit(caller: str) -> None:
+    """Cap like/unlike actions per caller. Raises 429 when exceeded."""
+    r = getattr(app.state, "redis", None)
+    if r is not None:
+        try:
+            key = f"likes:ratelimit:{caller}"
+            count = r.incr(key)
+            if count == 1:
+                r.expire(key, LIKE_RATE_WINDOW_S)
+            if count > LIKE_RATE_LIMIT:
+                raise HTTPException(
+                    status_code=429, detail="Rate limit exceeded, try again later"
+                )
+            return
+        except HTTPException:
+            raise
+        except Exception:
+            pass  # fall through to in-memory bucket
+    now = time.monotonic()
+    bucket = _like_rate_buckets.get(caller)
+    if bucket is None:
+        bucket = []
+        _like_rate_buckets[caller] = bucket
+    cutoff = now - LIKE_RATE_WINDOW_S
+    # Timestamps are append-ordered, so expired entries are a prefix.
+    bucket[:] = [t for t in bucket if t > cutoff]
+    if len(bucket) >= LIKE_RATE_LIMIT:
+        raise HTTPException(
+            status_code=429, detail="Rate limit exceeded, try again later"
+        )
+    bucket.append(now)
 
 
 @app.get("/")
@@ -250,6 +304,8 @@ def list_images():
     s3_client = getattr(app.state, "s3_client", None)
 
     for d in docs:
+        # Backfill likes for docs written before the likes field existed.
+        d.setdefault("likes", 0)
         url = None
         key = cache_key(d["name"])
         # try cache first
@@ -397,6 +453,51 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
     created_dt = datetime.utcnow()
 
     # persist metadata in MongoDB and return result
-    doc = {"name": obj_name, "createdAt": created_dt}
+    doc = {"name": obj_name, "createdAt": created_dt, "likes": 0, "liked_by": []}
     app.state.db.images.insert_one(doc)
     return {"name": obj_name, "createdAt": created_dt.isoformat()}
+
+
+def _like_status(name: str, caller: str) -> LikeResponse:
+    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
+    likes = int(doc.get("likes", 0) or 0)
+    liked_by = doc.get("liked_by") or []
+    return LikeResponse(name=name, likes=max(likes, 0), liked=caller in liked_by)
+
+
+@app.post("/images/{name}/like", response_model=LikeResponse)
+def like_image(name: str, request: Request):
+    """Idempotently like an image as the caller. Double-like doesn't double-count."""
+    if app.state.db is None:
+        raise HTTPException(status_code=503, detail="Database not available")
+    if app.state.db.images.find_one({"name": name}, {"_id": 0, "name": 1}) is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    caller = _caller_identity(request)
+    _check_like_rate_limit(f"{caller}:like")
+    # Atomic: only increment when this caller hasn't liked yet. Also backfills
+    # pre-likes docs (missing liked_by/likes) via $addToSet/$inc.
+    app.state.db.images.update_one(
+        {"name": name, "liked_by": {"$ne": caller}},
+        {"$addToSet": {"liked_by": caller}, "$inc": {"likes": 1}},
+    )
+    return _like_status(name, caller)
+
+
+@app.post("/images/{name}/unlike", response_model=LikeResponse)
+def unlike_image(name: str, request: Request):
+    """Idempotently remove the caller's like. Unliking twice stays at one decrement."""
+    if app.state.db is None:
+        raise HTTPException(status_code=503, detail="Database not available")
+    if app.state.db.images.find_one({"name": name}, {"_id": 0, "name": 1}) is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    caller = _caller_identity(request)
+    _check_like_rate_limit(f"{caller}:unlike")
+    app.state.db.images.update_one(
+        {"name": name, "liked_by": caller},
+        {"$pull": {"liked_by": caller}, "$inc": {"likes": -1}},
+    )
+    # Clamp at zero in case of legacy/inconsistent counts.
+    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
+    if doc is not None and int(doc.get("likes", 0) or 0) < 0:
+        app.state.db.images.update_one({"name": name}, {"$set": {"likes": 0}})
+    return _like_status(name, caller)
