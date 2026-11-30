@@ -1396,3 +1396,44 @@ def test_ensure_variant_fields_normalizes(healthy_state):
     assert by_name["junk.png"]["variant_bytes"] == 0
     assert by_name["junk.png"]["original_bytes"] == 0
     assert by_name["junk.png"]["bytes_saved"] == 0
+
+
+class FakeMinioVariantFails(FakeMinioUpload):
+    def put_object(self, bucket, name, data, length, content_type=None):
+        if name.endswith(".webp"):
+            raise RuntimeError("connection reset")
+        return super().put_object(bucket, name, data, length, content_type)
+
+
+def test_upload_variant_failure_still_succeeds(healthy_state):
+    from test_variants import photo_jpeg
+
+    main.app.state.db = FakeDB([])
+    store = FakeMinioVariantFails()
+    main.app.state.minio_client = store
+
+    from fastapi import UploadFile
+
+    async def run():
+        return await main.upload_image(
+            UploadFile(
+                file=io.BytesIO(photo_jpeg()),
+                filename="photo.jpg",
+                headers={"content-type": "image/jpeg"},
+            )
+        )
+
+    out = asyncio.run(run())
+    doc = main.app.state.db.images.docs[0]
+    assert out["name"] == doc["name"]
+    assert doc["variant"] is None
+    assert doc["bytes_saved"] == 0
+    assert list(store.buckets["newbucket"]) == [doc["name"]]
+
+
+def test_file_falls_back_to_original_when_variant_missing(healthy_state):
+    main.app.state.db = FakeDB([_doc_with_variant()])
+    main.app.state.minio_client = FakeMinioFiles({"a.png": b"orig-bytes"})
+    main.app.state.s3_client = FakeS3File({})
+
+    assert _collect(main.get_image_file("a.png", _webp_req())) == b"orig-bytes"

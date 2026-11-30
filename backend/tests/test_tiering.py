@@ -480,3 +480,51 @@ def test_variant_name_helper():
 
     assert variant_name("abc123.png") == "abc123.webp"
     assert variant_name("noext") == "noext.webp"
+
+
+def test_stranded_variant_retried_without_repromote():
+    docs = [
+        {
+            "name": "hot.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 9,
+            "liked_by": ["a", "b", "c"],
+            "variant": "hot.webp",
+            "tier": "hot",
+        }
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "hot.png", b"orig")
+    minio.put_bytes("mb", "hot.webp", b"variant")
+    s3 = FakeS3Store()
+    s3.put_bytes("sb", "hot.png", b"orig")
+    redis = FakeRedisStore()
+    stats = tiering.run_once(db, minio, s3, redis, cfg(), "mb", "sb")
+
+    assert s3.buckets["sb"]["hot.webp"] == b"variant"
+    assert db.images.docs[0]["tier"] == "hot"
+    assert stats["promoted"] == 0  # original already there; variant retried
+    assert stats["errors"] == 0
+    assert "signedurl:hot.webp:webp" in redis.deleted
+
+
+def test_hot_with_s3_down_skips_placement():
+    docs = [
+        {
+            "name": "hot.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 9,
+            "tier": "s3",
+        }
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "hot.png", b"orig")
+    stats = tiering.run_once(db, minio, None, FakeRedisStore(), cfg(), "mb", "sb")
+
+    # Unreachable S3 is unknown, not absent: keep tier, store score.
+    assert stats["skipped"] == 1
+    assert stats["errors"] == 0
+    assert db.images.docs[0]["tier"] == "s3"
+    assert db.images.docs[0]["score"] == 27.0

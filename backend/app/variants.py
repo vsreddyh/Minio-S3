@@ -1,7 +1,8 @@
 """Image variants for transfer savings (issue #13).
 
-On upload the original is transcoded to WebP alongside itself: same pixels,
-~30-50% fewer bytes for photographic content. The variant lives next to the
+On upload the original is transcoded to WebP alongside itself: same
+dimensions at ~30-50% fewer bytes for photographic content (lossy, so
+pixels are close rather than identical). The variant lives next to the
 original (`<stem>.webp`), rides the same tiering flow to S3 on promotion,
 and is served to browsers that advertise `image/webp` (plain `<img>` does;
 `<picture>` with an explicit webp `<source>` is belt-and-braces).

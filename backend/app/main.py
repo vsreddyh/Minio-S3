@@ -2,6 +2,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List
 from datetime import datetime, timedelta
+import asyncio
 import ipaddress
 import os
 import time
@@ -809,62 +810,65 @@ def get_image_file(name: str, request: Request = None, format: str = "auto"):
             accept = ""
         if stored_variant and "image/webp" in accept.lower():
             serve_name = stored_variant
-    if minio_client is not None:
-        try:
-            stat = minio_client.stat_object(MINIO_BUCKET, serve_name)
-            obj = minio_client.get_object(MINIO_BUCKET, serve_name)
+    for target in dict.fromkeys([serve_name, name]):
+        # A missing variant falls back to the original: the variant is an
+        # optimization, so its absence must never 404 a present original.
+        if minio_client is not None:
+            try:
+                stat = minio_client.stat_object(MINIO_BUCKET, target)
+                obj = minio_client.get_object(MINIO_BUCKET, target)
 
-            def minio_stream():
-                try:
-                    for chunk in obj.stream(32 * 1024):
-                        yield chunk
-                finally:
-                    obj.close()
-                    obj.release_conn()
-
-            media_type = getattr(stat, "content_type", None) or "application/octet-stream"
-            headers = {"Content-Disposition": f'inline; filename="{name}"'}
-            return StreamingResponse(minio_stream(), media_type=media_type, headers=headers)
-        except S3Error as e:
-            if _s3_error_code(e) in _MISSING_S3_CODES:
-                minio_missing = True
-            else:
-                # MinIO-side failure (denied, broken bucket, ...): S3 may
-                # still serve, but MinIO state is now unknown, not missing.
-                print(f"MinIO file read failed for {name!r}: {e}")
-                minio_unknown = True
-                minio_error = e
-        except Exception as e:
-            print(f"MinIO file read failed for {name!r}: {e}")
-            minio_unknown = True
-            minio_error = e
-
-    if s3_client is not None:
-        try:
-            obj = s3_client.get_object(Bucket=AWS_S3_BUCKET, Key=serve_name)
-            body = obj["Body"]
-
-            def s3_stream():
-                try:
-                    for chunk in body.iter_chunks(chunk_size=32 * 1024):
-                        yield chunk
-                finally:
+                def minio_stream():
                     try:
-                        body.close()
-                    except Exception:
-                        pass
+                        for chunk in obj.stream(32 * 1024):
+                            yield chunk
+                    finally:
+                        obj.close()
+                        obj.release_conn()
 
-            media_type = obj.get("ContentType") or "application/octet-stream"
-            headers = {"Content-Disposition": f'inline; filename="{name}"'}
-            return StreamingResponse(s3_stream(), media_type=media_type, headers=headers)
-        except HTTPException:
-            raise
-        except Exception as e:
-            if _is_s3_not_found(e):
-                s3_missing = True
-            else:
-                print(f"S3 file read failed for {name!r}: {e}")
-                s3_unknown = True
+                media_type = getattr(stat, "content_type", None) or "application/octet-stream"
+                headers = {"Content-Disposition": f'inline; filename="{name}"'}
+                return StreamingResponse(minio_stream(), media_type=media_type, headers=headers)
+            except S3Error as e:
+                if _s3_error_code(e) in _MISSING_S3_CODES:
+                    minio_missing = True
+                else:
+                    # MinIO-side failure (denied, broken bucket, ...): S3 may
+                    # still serve, but MinIO state is now unknown, not missing.
+                    print(f"MinIO file read failed for {target!r}: {e}")
+                    minio_unknown = True
+                    minio_error = minio_error or e
+            except Exception as e:
+                print(f"MinIO file read failed for {target!r}: {e}")
+                minio_unknown = True
+                minio_error = minio_error or e
+
+        if s3_client is not None:
+            try:
+                obj = s3_client.get_object(Bucket=AWS_S3_BUCKET, Key=target)
+                body = obj["Body"]
+
+                def s3_stream():
+                    try:
+                        for chunk in body.iter_chunks(chunk_size=32 * 1024):
+                            yield chunk
+                    finally:
+                        try:
+                            body.close()
+                        except Exception:
+                            pass
+
+                media_type = obj.get("ContentType") or "application/octet-stream"
+                headers = {"Content-Disposition": f'inline; filename="{name}"'}
+                return StreamingResponse(s3_stream(), media_type=media_type, headers=headers)
+            except HTTPException:
+                raise
+            except Exception as e:
+                if _is_s3_not_found(e):
+                    s3_missing = True
+                else:
+                    print(f"S3 file read failed for {target!r}: {e}")
+                    s3_unknown = True
 
     s3_absent = s3_missing or (s3_client is None and not s3_configured)
     if minio_missing and s3_absent:
@@ -955,9 +959,11 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
         )
 
     # Transcode alongside the original (never fails the upload: junk in,
-    # no variant out). The variant rides the same tiering flow to S3 and
-    # is served to browsers advertising image/webp.
-    variant = variants.make_webp_variant(body)
+    # no variant out). Runs in a thread so Pillow (method=6, slowest/best)
+    # doesn't block the event loop for other requests. The variant rides
+    # the same tiering flow to S3 and is served to browsers advertising
+    # image/webp.
+    variant = await asyncio.to_thread(variants.make_webp_variant, body)
     variant_info = variants.select_variant(obj_name, body, variant)
     if variant_info["variant"]:
         try:
@@ -968,7 +974,9 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
                 length=len(variant),
                 content_type="image/webp",
             )
-        except S3Error as e:
+        except Exception as e:
+            # Original is already stored: degrade to no-variant rather
+            # than 500ing the upload with an orphaned object.
             print(f"WARNING: variant upload failed for {obj_name!r}: {e}")
             variant_info = variants.select_variant(obj_name, body, None)
 

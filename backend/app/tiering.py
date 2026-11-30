@@ -163,12 +163,9 @@ def _check_s3(s3_client, bucket: str, name: str):
         return False if _is_missing_storage_error(e) else None
 
 
-def _copy_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name: str) -> None:
-    _copy_one_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name)
-    # Variants ride the same flow (#13): hot means both bytes in S3.
-    variant = variant_name(name)
-    if _check_minio(minio_client, minio_bucket, variant) is True:
-        _copy_one_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, variant)
+def _doc_variant(doc: dict) -> str | None:
+    variant = doc.get("variant")
+    return variant if isinstance(variant, str) and variant else None
 
 
 def _copy_one_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name: str) -> None:
@@ -287,12 +284,26 @@ def run_once(db, minio_client, s3_client, redis_client, cfg: dict,
                 score, has_s3, cfg[TIER_PROMOTE], cfg[TIER_DEMOTE]
             )
             moved = False
-            if tier == "hot" and not has_s3:
-                # s3_client is necessarily present here: a None client
-                # yields has_s3 None, which skips above.
-                _copy_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name)
-                stats["promoted"] += 1
-                moved = True
+            if tier == "hot":
+                if s3_client is None:
+                    # Measurably absent S3 (no creds / unreachable at
+                    # startup): keep tier, retry copy once S3 returns.
+                    print(f"WARNING: {name!r} scores hot but S3 is unavailable")
+                    stats["errors"] += 1
+                    _store(db, name, score, None, prev_tier)
+                    continue
+                if not has_s3:
+                    _copy_one_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name)
+                    moved = True
+                    stats["promoted"] += 1
+                # Variant rides along: doc metadata if present, else the
+                # derived sibling name. A past blip may have copied the
+                # original without its variant — retry independently.
+                variant = _doc_variant(d) or variant_name(name)
+                if _check_minio(minio_client, minio_bucket, variant) is True:
+                    if _check_s3(s3_client, s3_bucket, variant) is False:
+                        _copy_one_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, variant)
+                        moved = True
             elif tier == "cold" and has_s3:
                 _delete_from_s3(s3_client, s3_bucket, name)
                 stats["demoted"] += 1
