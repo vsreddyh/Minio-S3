@@ -1,6 +1,7 @@
 """Lightweight tests that do not require MongoDB, MinIO, S3, or Redis."""
 
 import asyncio
+import io
 import ipaddress
 import time
 from datetime import datetime
@@ -279,7 +280,12 @@ def test_list_images_keeps_unresolvable_objects():
             "last_viewed_at": None,
             "tier": "cold",
             "score": 0.0,
+            "variant": None,
+            "variant_bytes": 0,
+            "original_bytes": 0,
+            "bytes_saved": 0,
             "object_url": None,
+            "variant_url": None,
         }
     ]
 
@@ -1181,3 +1187,212 @@ def test_list_images_outage_resolves_null(healthy_state):
 
     docs = main.list_images()
     assert docs[0]["object_url"] is None
+
+
+def test_upload_jpeg_creates_webp_variant(healthy_state):
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg()
+    main.app.state.db = FakeDB([])
+    store = FakeMinioUpload()
+    main.app.state.minio_client = store
+
+    from fastapi import UploadFile
+
+    async def run():
+        return await main.upload_image(
+            UploadFile(
+                file=io.BytesIO(jpg),
+                filename="photo.jpg",
+                headers={"content-type": "image/jpeg"},
+            )
+        )
+
+    out = asyncio.run(run())
+    assert out["name"].endswith(".jpg")
+    doc = main.app.state.db.images.docs[0]
+    assert doc["variant"] == doc["name"].rsplit(".", 1)[0] + ".webp"
+    assert doc["name"] in store.buckets["newbucket"]
+    assert doc["variant"] in store.buckets["newbucket"]
+    assert doc["original_bytes"] == len(jpg)
+    assert doc["bytes_saved"] > 0
+
+
+def test_upload_text_has_no_variant(healthy_state):
+    main.app.state.db = FakeDB([])
+    store = FakeMinioUpload()
+    main.app.state.minio_client = store
+
+    from fastapi import UploadFile
+
+    async def run():
+        return await main.upload_image(
+            UploadFile(
+                file=io.BytesIO(b"hello world"),
+                filename="note.txt",
+                headers={"content-type": "text/plain"},
+            )
+        )
+
+    asyncio.run(run())
+    doc = main.app.state.db.images.docs[0]
+    assert doc["variant"] is None
+    assert doc["bytes_saved"] == 0
+    assert list(store.buckets["newbucket"]) == [doc["name"]]
+
+
+class FakeMinioUpload(FakeMinio):
+    def __init__(self):
+        self.buckets = {}
+
+    def bucket_exists(self, bucket):
+        return bucket in self.buckets or True
+
+    def make_bucket(self, bucket):
+        self.buckets.setdefault(bucket, {})
+
+    def put_object(self, bucket, name, data, length, content_type=None):
+        self.buckets.setdefault(bucket, {})[name] = data.read()
+
+
+class FakeMinioFiles(FakeMinio):
+    def __init__(self, files):
+        self.files = files
+
+    def stat_object(self, bucket, name):
+        if name not in self.files:
+            raise S3Error("NoSuchKey", "missing", "", "", "", None)
+        return SimpleNamespace(content_type="image/png")
+
+    def get_object(self, bucket, name):
+        if name not in self.files:
+            raise S3Error("NoSuchKey", "missing", "", "", "", None)
+        return FakeBytesObj(self.files[name])
+
+
+class FakeBytesObj:
+    def __init__(self, data):
+        self._data = data
+
+    def stream(self, chunk_size):
+        yield self._data
+
+    def close(self):
+        pass
+
+    def release_conn(self):
+        pass
+
+
+def _doc_with_variant():
+    return {
+        "name": "a.png",
+        "createdAt": "2026-01-01T00:00:00",
+        "variant": "a.webp",
+        "variant_bytes": 100,
+        "original_bytes": 400,
+        "bytes_saved": 300,
+    }
+
+
+def _webp_req(accept="image/avif,image/webp,image/png,*/*;q=0.8"):
+    return SimpleNamespace(
+        headers={"accept": accept}, client=SimpleNamespace(host="1.1.1.1")
+    )
+
+
+def test_list_images_includes_variant_url(healthy_state):
+    main.app.state.minio_client = FakeMinio()
+    main.app.state.s3_client = FakeS3()
+    main.app.state.redis = None
+    main.app.state.db = FakeDB([_doc_with_variant()])
+
+    docs = main.list_images()
+    assert docs[0]["variant_url"] == "minio-url:a.webp"
+    assert docs[0]["bytes_saved"] == 300
+
+
+def test_list_images_no_variant_no_url(healthy_state):
+    main.app.state.minio_client = FakeMinio()
+    main.app.state.s3_client = FakeS3()
+    main.app.state.redis = None
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    docs = main.list_images()
+    assert docs[0]["variant_url"] is None
+    assert docs[0]["variant"] is None
+    assert docs[0]["bytes_saved"] == 0
+
+
+def test_file_serves_webp_when_accepted(healthy_state):
+    main.app.state.db = FakeDB([_doc_with_variant()])
+    main.app.state.minio_client = FakeMinioFiles(
+        {"a.png": b"orig-bytes", "a.webp": b"webp-bytes"}
+    )
+    main.app.state.s3_client = None
+
+    assert _collect(main.get_image_file("a.png", _webp_req())) == b"webp-bytes"
+
+
+def test_file_serves_original_without_webp_accept(healthy_state):
+    main.app.state.db = FakeDB([_doc_with_variant()])
+    main.app.state.minio_client = FakeMinioFiles(
+        {"a.png": b"orig-bytes", "a.webp": b"webp-bytes"}
+    )
+    main.app.state.s3_client = None
+
+    req = SimpleNamespace(
+        headers={"accept": "image/png"}, client=SimpleNamespace(host="1.1.1.1")
+    )
+    assert _collect(main.get_image_file("a.png", req)) == b"orig-bytes"
+
+
+def test_file_format_original_forces_original(healthy_state):
+    main.app.state.db = FakeDB([_doc_with_variant()])
+    main.app.state.minio_client = FakeMinioFiles(
+        {"a.png": b"orig-bytes", "a.webp": b"webp-bytes"}
+    )
+    main.app.state.s3_client = None
+
+    assert (
+        _collect(main.get_image_file("a.png", _webp_req(), format="original"))
+        == b"orig-bytes"
+    )
+
+
+def test_file_invalid_format_is_400(healthy_state):
+    main.app.state.db = FakeDB([_doc_with_variant()])
+    main.app.state.minio_client = FakeMinioFiles({"a.png": b"orig-bytes"})
+    main.app.state.s3_client = None
+
+    with pytest.raises(HTTPException) as exc:
+        main.get_image_file("a.png", _webp_req(), format="tiny")
+    assert exc.value.status_code == 400
+
+
+def test_ensure_variant_fields_normalizes(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {"name": "legacy.png", "createdAt": "2026-01-01T00:00:00"},
+            {
+                "name": "junk.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "variant": 123,
+                "variant_bytes": -5,
+                "original_bytes": "lots",
+                "bytes_saved": -1,
+            },
+        ]
+    )
+
+    main._ensure_variant_fields()
+
+    by_name = {d["name"]: d for d in main.app.state.db.images.docs}
+    assert by_name["legacy.png"]["variant"] is None
+    assert by_name["legacy.png"]["bytes_saved"] == 0
+    assert by_name["junk.png"]["variant"] is None
+    assert by_name["junk.png"]["variant_bytes"] == 0
+    assert by_name["junk.png"]["original_bytes"] == 0
+    assert by_name["junk.png"]["bytes_saved"] == 0

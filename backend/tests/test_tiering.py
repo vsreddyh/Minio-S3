@@ -425,3 +425,58 @@ def test_is_missing_storage_error_shapes():
     )
     assert not tiering._is_missing_storage_error(RuntimeError("timeout"))
     assert not tiering._is_missing_storage_error(FakeS3Error("AccessDenied"))
+
+
+def test_promote_copies_variant_too():
+    docs = [
+        {
+            "name": "hot.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 5,
+            "liked_by": ["a"],
+            "views": 4,
+            "last_viewed_at": datetime(2026, 1, 10),
+        }
+    ]
+    db, minio, s3, redis, stats = _run(
+        docs, minio_names=("hot.png", "hot.webp")
+    )
+
+    assert s3.buckets["sb"]["hot.png"] == b"img"
+    assert s3.buckets["sb"]["hot.webp"] == b"img"
+    assert db.images.docs[0]["tier"] == "hot"
+    assert stats["promoted"] == 1
+    assert "signedurl:hot.png" in redis.deleted
+    assert "signedurl:hot.webp:webp" in redis.deleted
+
+
+def test_demote_deletes_variant_too():
+    docs = [
+        {
+            "name": "cold.png",
+            "createdAt": datetime(2026, 1, 10),
+            "likes": 0,
+            "liked_by": [],
+            "views": 0,
+            "tier": "hot",
+        }
+    ]
+    db, minio, s3, redis, stats = _run(
+        docs,
+        minio_names=("cold.png", "cold.webp"),
+        s3_names=("cold.png", "cold.webp"),
+    )
+
+    assert s3.buckets.get("sb", {}) == {}
+    assert "cold.png" in minio.buckets["mb"]  # source of truth kept
+    assert "cold.webp" in minio.buckets["mb"]  # variant kept locally too
+    assert db.images.docs[0]["tier"] == "cold"
+    assert stats["demoted"] == 1
+    assert "signedurl:cold.webp:webp" in redis.deleted
+
+
+def test_variant_name_helper():
+    from app.variants import variant_name
+
+    assert variant_name("abc123.png") == "abc123.webp"
+    assert variant_name("noext") == "noext.webp"

@@ -24,6 +24,7 @@ import redis
 
 from .schemas import Image, ImageOut, LikeResponse, ViewResponse
 from .tiering import _aws_region, _redis_url
+from . import variants
 
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://admin:password123@localhost:27017")
@@ -170,6 +171,48 @@ def startup_db_client():
     _ensure_likes_fields()
     _ensure_views_fields()
     _ensure_tiering_fields()
+    _ensure_variant_fields()
+
+
+def _ensure_variant_fields() -> None:
+    """Persisted defaults for docs predating variants (#13).
+
+    variant must be a non-empty string or None; byte counts must be
+    non-negative ints; bytes_saved must equal original - variant (or 0
+    without a variant). Best-effort; never breaks startup.
+    """
+    db = getattr(app.state, "db", None)
+    if db is None:
+        return
+    try:
+        docs = list(db.images.find({}, {"_id": 0}))
+    except Exception:
+        return
+    for d in docs:
+        variant = d.get("variant")
+        clean_variant = variant if isinstance(variant, str) and variant else None
+        clean = {"variant": clean_variant}
+        for field in ("variant_bytes", "original_bytes"):
+            value = d.get(field)
+            clean[field] = (
+                value
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                else 0
+            )
+        if clean_variant is None:
+            clean["bytes_saved"] = 0
+        else:
+            saved = d.get("bytes_saved")
+            clean["bytes_saved"] = (
+                saved
+                if isinstance(saved, int) and not isinstance(saved, bool) and saved >= 0
+                else max(clean["original_bytes"] - clean["variant_bytes"], 0)
+            )
+        if any(d.get(k) != v for k, v in clean.items()):
+            try:
+                db.images.update_one({"name": d["name"]}, {"$set": clean})
+            except Exception:
+                pass
 
 
 def _ensure_tiering_fields() -> None:
@@ -577,9 +620,85 @@ def list_images():
     def cache_key(name: str) -> str:
         return f"signedurl:{name}"
 
-    r = getattr(app.state, "redis", None)
-    minio_client = getattr(app.state, "minio_client", None)
-    s3_client = getattr(app.state, "s3_client", None)
+    def signed_url_for(obj_name: str, prefer_s3: bool, cache_suffix: str = ""):
+        """Tier-aware presigned URL with Redis cache. Never raises: None on
+        any failure (missing object, unreachable store, cache error)."""
+        r = getattr(app.state, "redis", None)
+        minio_client = getattr(app.state, "minio_client", None)
+        s3_client = getattr(app.state, "s3_client", None)
+        url = None
+        try:
+            key = cache_key(obj_name) + cache_suffix
+        except Exception:
+            return None
+        # try cache first
+        if r is not None:
+            try:
+                url = r.get(key)
+            except Exception:
+                url = None
+        if url:
+            return url
+        # compute signed URL (tier-aware order; fall back to the other store)
+        try:
+            object_exists_in_minio = False
+            if minio_client:
+                try:
+                    minio_client.stat_object(MINIO_BUCKET, obj_name)
+                    object_exists_in_minio = True
+                except Exception:
+                    # Missing object OR unreachable MinIO: either way MinIO
+                    # can't serve it, so fall through to the S3 check.
+                    object_exists_in_minio = False
+
+            object_exists_in_s3 = False
+            if s3_client:
+                try:
+                    s3_client.head_object(Bucket=AWS_S3_BUCKET, Key=obj_name)
+                    object_exists_in_s3 = True
+                except Exception:
+                    object_exists_in_s3 = False
+
+            if prefer_s3:
+                if s3_client and object_exists_in_s3:
+                    url = s3_client.generate_presigned_url(
+                        "get_object",
+                        Params={
+                            "Bucket": AWS_S3_BUCKET,
+                            "Key": f"{obj_name}",
+                        },
+                        ExpiresIn=3600,
+                    )
+                elif minio_client and object_exists_in_minio:
+                    url = minio_client.presigned_get_object(
+                        MINIO_BUCKET, obj_name, expires=timedelta(hours=1)
+                    )
+            else:
+                if minio_client and object_exists_in_minio:
+                    url = minio_client.presigned_get_object(
+                        MINIO_BUCKET, obj_name, expires=timedelta(hours=1)
+                    )
+                elif s3_client and object_exists_in_s3:
+                    url = s3_client.generate_presigned_url(
+                        "get_object",
+                        Params={
+                            "Bucket": AWS_S3_BUCKET,
+                            "Key": f"{obj_name}",
+                        },
+                        ExpiresIn=3600,
+                    )
+                else:
+                    url = None
+        except Exception as e:
+            print(f"Error generating signed URL: {e}")
+            url = None
+        # cache the result with TTL slightly less than signed URL expiry (e.g., 55 minutes)
+        if r is not None and url:
+            try:
+                r.setex(key, 55 * 60, url)
+            except Exception:
+                pass
+        return url
 
     kept = []
     for d in docs:
@@ -620,87 +739,25 @@ def list_images():
             and score >= 0
             else 0.0
         )
+        variant = d.get("variant")
+        if not isinstance(variant, str) or not variant:
+            variant = None
+        d["variant"] = variant
+        for field in ("variant_bytes", "original_bytes", "bytes_saved"):
+            value = d.get(field)
+            d[field] = (
+                value
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                else 0
+            )
         # Tier-aware resolution: hot images are S3-first (MinIO fallback);
-        # everything else stays MinIO-first (S3 fallback).
+        # everything else stays MinIO-first (S3 fallback). The variant
+        # follows the same preference; its URL feeds <picture> sources.
         prefer_s3 = d["tier"] == "hot"
-        url = None
-        try:
-            key = cache_key(name)
-        except Exception:
-            print(f"skipping image doc with unusable name: {name!r}")
-            continue
-        # try cache first
-        if r is not None:
-            try:
-                url = r.get(key)
-            except Exception:
-                url = None
-        if url:
-            d["object_url"] = url
-            kept.append(d)
-            continue
-
-        # compute signed URL (tier-aware order; fall back to the other store)
-        try:
-            object_exists_in_minio = False
-            if minio_client:
-                try:
-                    minio_client.stat_object(MINIO_BUCKET, name)
-                    object_exists_in_minio = True
-                except Exception:
-                    # Missing object OR unreachable MinIO: either way MinIO
-                    # can't serve it, so fall through to the S3 check.
-                    object_exists_in_minio = False
-
-            object_exists_in_s3 = False
-            if s3_client:
-                try:
-                    s3_client.head_object(Bucket=AWS_S3_BUCKET, Key=name)
-                    object_exists_in_s3 = True
-                except Exception:
-                    object_exists_in_s3 = False
-
-            if prefer_s3:
-                if s3_client and object_exists_in_s3:
-                    url = s3_client.generate_presigned_url(
-                        "get_object",
-                        Params={
-                            "Bucket": AWS_S3_BUCKET,
-                            "Key": f"{name}",
-                        },
-                        ExpiresIn=3600,
-                    )
-                elif minio_client and object_exists_in_minio:
-                    url = minio_client.presigned_get_object(
-                        MINIO_BUCKET, name, expires=timedelta(hours=1)
-                    )
-            else:
-                if minio_client and object_exists_in_minio:
-                    url = minio_client.presigned_get_object(
-                        MINIO_BUCKET, name, expires=timedelta(hours=1)
-                    )
-                elif s3_client and object_exists_in_s3:
-                    url = s3_client.generate_presigned_url(
-                        "get_object",
-                        Params={
-                            "Bucket": AWS_S3_BUCKET,
-                            "Key": f"{name}",
-                        },
-                        ExpiresIn=3600,
-                    )
-                else:
-                    url = None
-        except Exception as e:
-            print(f"Error generating signed URL: {e}")
-            url = None
-
-        d["object_url"] = url
-        # cache the result with TTL slightly less than signed URL expiry (e.g., 55 minutes)
-        if r is not None and url:
-            try:
-                r.setex(key, 55 * 60, url)
-            except Exception:
-                pass
+        d["object_url"] = signed_url_for(name, prefer_s3)
+        d["variant_url"] = (
+            signed_url_for(variant, prefer_s3, ":webp") if variant else None
+        )
         kept.append(d)
 
     print(kept)
@@ -708,17 +765,22 @@ def list_images():
 
 
 @app.get("/images/file/{name}")
-def get_image_file(name: str):
+def get_image_file(name: str, request: Request = None, format: str = "auto"):
     """Return the image bytes by object name: MinIO first, S3 fallback.
 
-    The S3 fallback serves tier-`s3` survivors whose MinIO copy is gone.
-    404 only when every checked store provably lacks the object (an
-    unconfigured S3 counts as lacking it — nothing of ours could be
-    there). 503 when a needed store can't be verified (never connected
-    or errored opaquely). 500 when a MinIO mid-request failure can't be
-    compensated by S3; 503 when a needed store can't be verified or no
-    storage backend is available at all.
+    Variant negotiation: with the default `format=auto`, a stored WebP
+    variant is served when the client advertises `image/webp` in Accept
+    (browsers do for `<img>`); `format=original` forces the uploaded bytes
+    (full-res / download). 404 only when every checked store provably
+    lacks the object (an unconfigured S3 counts as lacking it — nothing
+    of ours could be there). 503 when a needed store can't be verified
+    (never connected or errored opaquely). 500 when a MinIO mid-request
+    failure can't be compensated by S3; 503 when no storage backend is
+    available at all.
     """
+    if format not in ("auto", "original"):
+        raise HTTPException(status_code=400, detail="format must be auto or original")
+
     minio_client = getattr(app.state, "minio_client", None)
     s3_client = getattr(app.state, "s3_client", None)
     if minio_client is None and s3_client is None:
@@ -733,10 +795,24 @@ def get_image_file(name: str):
     minio_unknown = minio_client is None
     s3_unknown = s3_client is None and s3_configured
     minio_error = None
+    serve_name = name
+    if format == "auto":
+        try:
+            db = getattr(app.state, "db", None)
+            doc = db.images.find_one({"name": name}, {"_id": 0}) if db is not None else None
+        except Exception:
+            doc = None
+        stored_variant = doc.get("variant") if isinstance(doc, dict) else None
+        try:
+            accept = (request.headers.get("accept", "") if request else "") or ""
+        except Exception:
+            accept = ""
+        if stored_variant and "image/webp" in accept.lower():
+            serve_name = stored_variant
     if minio_client is not None:
         try:
-            stat = minio_client.stat_object(MINIO_BUCKET, name)
-            obj = minio_client.get_object(MINIO_BUCKET, name)
+            stat = minio_client.stat_object(MINIO_BUCKET, serve_name)
+            obj = minio_client.get_object(MINIO_BUCKET, serve_name)
 
             def minio_stream():
                 try:
@@ -765,7 +841,7 @@ def get_image_file(name: str):
 
     if s3_client is not None:
         try:
-            obj = s3_client.get_object(Bucket=AWS_S3_BUCKET, Key=name)
+            obj = s3_client.get_object(Bucket=AWS_S3_BUCKET, Key=serve_name)
             body = obj["Body"]
 
             def s3_stream():
@@ -878,6 +954,24 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
             content={"detail": f"MinIO upload failed: {e}"},
         )
 
+    # Transcode alongside the original (never fails the upload: junk in,
+    # no variant out). The variant rides the same tiering flow to S3 and
+    # is served to browsers advertising image/webp.
+    variant = variants.make_webp_variant(body)
+    variant_info = variants.select_variant(obj_name, body, variant)
+    if variant_info["variant"]:
+        try:
+            minio_client.put_object(
+                MINIO_BUCKET,
+                variant_info["variant"],
+                data=io.BytesIO(variant),
+                length=len(variant),
+                content_type="image/webp",
+            )
+        except S3Error as e:
+            print(f"WARNING: variant upload failed for {obj_name!r}: {e}")
+            variant_info = variants.select_variant(obj_name, body, None)
+
     created_dt = datetime.utcnow()
 
     # persist metadata in MongoDB and return result
@@ -890,6 +984,10 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
         "last_viewed_at": None,
         "tier": "cold",
         "score": 0.0,
+        "variant": variant_info["variant"],
+        "variant_bytes": variant_info["variant_bytes"],
+        "original_bytes": variant_info["original_bytes"],
+        "bytes_saved": variant_info["bytes_saved"],
     }
     app.state.db.images.insert_one(doc)
     return {"name": obj_name, "createdAt": created_dt.isoformat()}

@@ -30,6 +30,8 @@ tier serving preference changes, since the preferred store moved.
 import os
 from datetime import datetime, timezone
 
+from .variants import variant_name
+
 # Tunables (also documented in .env.example, forwarded in docker-compose.yml).
 TIER_W_LIKES = "TIER_W_LIKES"
 TIER_W_VIEWS = "TIER_W_VIEWS"
@@ -162,6 +164,14 @@ def _check_s3(s3_client, bucket: str, name: str):
 
 
 def _copy_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name: str) -> None:
+    _copy_one_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name)
+    # Variants ride the same flow (#13): hot means both bytes in S3.
+    variant = variant_name(name)
+    if _check_minio(minio_client, minio_bucket, variant) is True:
+        _copy_one_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, variant)
+
+
+def _copy_one_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name: str) -> None:
     obj = minio_client.get_object(minio_bucket, name)
     try:
         data = obj.read()
@@ -180,11 +190,23 @@ def _copy_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name: str) -> 
     s3_client.put_object(**kwargs)
 
 
+def _delete_from_s3(s3_client, s3_bucket, name: str) -> None:
+    s3_client.delete_object(Bucket=s3_bucket, Key=name)
+    variant = variant_name(name)
+    try:
+        s3_client.delete_object(Bucket=s3_bucket, Key=variant)
+    except Exception as e:
+        print(f"WARNING: variant delete failed for {variant!r}: {e}")
+
+
 def _invalidate(redis_client, name: str) -> None:
     if redis_client is None:
         return
     try:
         redis_client.delete(f"signedurl:{name}")
+        # Variant URLs are cached under a derived key; dropping a
+        # non-existent key is a no-op.
+        redis_client.delete(f"signedurl:{variant_name(name)}:webp")
     except Exception as e:
         print(f"WARNING: redis invalidate failed for {name!r}: {e}")
 
@@ -272,7 +294,7 @@ def run_once(db, minio_client, s3_client, redis_client, cfg: dict,
                 stats["promoted"] += 1
                 moved = True
             elif tier == "cold" and has_s3:
-                s3_client.delete_object(Bucket=s3_bucket, Key=name)
+                _delete_from_s3(s3_client, s3_bucket, name)
                 stats["demoted"] += 1
                 moved = True
             _store(db, name, score, tier)

@@ -62,6 +62,9 @@ services:
       - TIER_PROMOTE=${TIER_PROMOTE:-10.0}
       - TIER_DEMOTE=${TIER_DEMOTE:-2.0}
 
+      # Transcoding (WebP variant alongside the original on upload)
+      - WEBP_QUALITY=${WEBP_QUALITY:-80}
+
   # MongoDB service
   mongo:
     image: mongo:noble

@@ -248,12 +248,17 @@ const MasonryGrid = forwardRef((props, ref) => {
         const liked = likedSet.has(img.name);
         return (
         <div key={img.name || idx} className="masonry-item masonry-view" data-name={img.name}>
-          <img
-            src={img.object_url}
-            alt={img.alt || img.name || `image-${idx}`}
-            loading="lazy"
-            className="masonry-img"
-          />
+          <picture>
+            {img.variant_url && (
+              <source srcSet={img.variant_url} type="image/webp" />
+            )}
+            <img
+              src={img.object_url}
+              alt={img.alt || img.name || `image-${idx}`}
+              loading="lazy"
+              className="masonry-img"
+            />
+          </picture>
           <button
             type="button"
             className={liked ? 'like-btn liked' : 'like-btn'}
