@@ -20,10 +20,13 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
 - `GET /images` resolves each image to a presigned URL: Redis → tier-aware
   store (`hot` images S3 first, otherwise MinIO first, 1h URLs) → fallback
   store, then caches in Redis. There is no pagination: every document is
-  returned. `object_url` is `null` when an object exists in neither store, and
+  returned. `object_url` is `null` when an object exists in neither store
+  (after the next tiering run invalidates any cached URL), and
   that does not fail the rest of the listing.
 - `GET /images/file/{name}` streams the object bytes — MinIO first, S3
-  fallback (404 only when the object is in neither store).
+  fallback. 404 when the object is provably in neither store; 500 when a
+  MinIO outage can't be compensated by S3; 503 when no storage backend is
+  available.
 - `POST /images/{name}/view` records a real display (202 for known images —
   404 for unknown names — and never 5xx): the
   gallery fires it once per image per page-load via IntersectionObserver

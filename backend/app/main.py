@@ -23,6 +23,7 @@ from botocore.exceptions import ClientError
 import redis
 
 from .schemas import Image, ImageOut, LikeResponse, ViewResponse
+from .tiering import _aws_region, _redis_url
 
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://admin:password123@localhost:27017")
@@ -35,10 +36,10 @@ MINIO_BUCKET = os.getenv("MINIO_BUCKET", "newbucket")
 # AWS S3 Configuration (fallback)
 AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")
 AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
-AWS_REGION = os.getenv("AWS_REGION", "us-west-2")
+AWS_REGION = _aws_region()
 AWS_S3_BUCKET = os.getenv("AWS_S3_BUCKET", "minioands3")
-# Redis configuration
-REDIS_URL = os.getenv("REDIS_URL", "redis://:redispassword123@localhost:6379/0")
+# Redis configuration (explicit URL else legacy host/port/password vars)
+REDIS_URL = _redis_url()
 # print(f"AWS S3 Config: {AWS_ACCESS_KEY_ID}, {AWS_REGION}, {AWS_S3_BUCKET}")
 
 # Likes rate limit: max state-changing like/unlike actions per caller per window.
@@ -710,9 +711,10 @@ def list_images():
 def get_image_file(name: str):
     """Return the image bytes by object name: MinIO first, S3 fallback.
 
-    The S3 fallback serves tier-`s3` survivors whose MinIO copy is gone;
-    404 only when the object is in neither store, 503 when no storage
-    backend is available at all.
+    The S3 fallback serves tier-`s3` survivors whose MinIO copy is gone.
+    404 when the object is provably in neither store; 500 when a MinIO
+    outage can't be compensated by S3; 503 when no storage backend is
+    available at all.
     """
     minio_client = getattr(app.state, "minio_client", None)
     s3_client = getattr(app.state, "s3_client", None)
@@ -739,7 +741,10 @@ def get_image_file(name: str):
         except S3Error as e:
             code = getattr(e, "code", None)
             if code not in ("NoSuchKey", "NoSuchObject", "404"):
-                raise HTTPException(status_code=500, detail=f"MinIO error: {e}")
+                # MinIO-side failure (denied, broken): S3 may still serve,
+                # so stash and try it like the generic-except path.
+                print(f"MinIO file read failed for {name!r}: {e}")
+                minio_error = e
             # else: missing in MinIO, try S3 below
         except Exception as e:
             # Unreachable MinIO counts as missing here iff S3 can serve;

@@ -13,6 +13,11 @@ Placement uses hysteresis so scores hovering near a boundary don't flap:
     else, S3 copy exists        -> s3 (keep copy, serve MinIO-first)
     else                        -> cold
 
+The ``hot`` rule keys off score even when only the S3 copy survives: a
+high-score S3-only object is still served S3-first. ``s3`` therefore
+always means "S3 copy exists, score below promote", with or without a
+MinIO copy alongside.
+
 MinIO is never deleted from by the worker: it stays the source of truth, so
 nothing the worker places ends up in neither store (out-of-band deletes
 can still strand an object — those are reported, not hidden). Redis
@@ -208,13 +213,19 @@ def run_once(db, minio_client, s3_client, redis_client, cfg: dict,
                 print(f"ERROR: {name!r} exists in neither store; leaving tier as-is")
                 stats["errors"] += 1
                 _store(db, name, score, None, prev_tier)
+                # Placement changed out from under a possibly cached URL:
+                # drop it so the next listing resolves null, not stale.
+                _invalidate(redis_client, name)
                 continue
             if not has_minio:
-                # S3-only survivor (MinIO copy lost): honest tier, no purge.
+                # S3-only survivor (MinIO copy lost): tier by score as usual
+                # (hot stays S3-first, which is also the only way to serve
+                # it); never purge the last copy.
                 print(f"WARNING: {name!r} missing from MinIO; tiering as s3-only")
                 stats["s3_only"] += 1
-                _store(db, name, score, "s3")
-                if prev_tier != "s3":
+                tier = "hot" if score >= cfg[TIER_PROMOTE] else "s3"
+                _store(db, name, score, tier)
+                if prev_tier != tier:
                     _invalidate(redis_client, name)
                 continue
             tier = decide_tier(

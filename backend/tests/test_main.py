@@ -1099,3 +1099,24 @@ def test_file_503_without_storage(healthy_state):
     with pytest.raises(HTTPException) as exc:
         main.get_image_file("a.png")
     assert exc.value.status_code == 503
+
+
+class FakeMinioDenied(FakeMinio):
+    def stat_object(self, bucket, name):
+        raise S3Error("AccessDenied", "denied", "", "", "", None)
+
+
+def test_file_minio_denied_falls_back_to_s3(healthy_state):
+    main.app.state.minio_client = FakeMinioDenied()
+    main.app.state.s3_client = FakeS3File({"a.png": b"s3-bytes"})
+
+    assert _collect(main.get_image_file("a.png")) == b"s3-bytes"
+
+
+def test_file_minio_denied_s3_missing_is_500(healthy_state):
+    main.app.state.minio_client = FakeMinioDenied()
+    main.app.state.s3_client = FakeS3File({})
+
+    with pytest.raises(HTTPException) as exc:
+        main.get_image_file("a.png")
+    assert exc.value.status_code == 500

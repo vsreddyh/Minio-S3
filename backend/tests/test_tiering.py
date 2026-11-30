@@ -248,37 +248,45 @@ def test_neither_store_is_error_not_loss():
     assert stats["promoted"] == stats["demoted"] == 0
     assert db.images.docs[0]["tier"] == "s3"  # left as-is, score still stored
     assert db.images.docs[0]["score"] == 0.0
+    # No copy anywhere means the cached URL must go, not linger 55min.
+    assert "signedurl:ghost.png" in redis.deleted
 
 
-def test_s3_only_survivor_tiered_s3():
+def test_high_score_s3_only_tiers_hot():
     docs = [{"name": "orphan.png", "createdAt": datetime(2026, 1, 10), "likes": 9}]
     db, minio, s3, redis, stats = _run(docs, s3_names=("orphan.png",))
 
-    assert db.images.docs[0]["tier"] == "s3"  # honest S3-only state, no purge
+    # Score-first rule holds without a MinIO copy: hot is S3-first, which
+    # is also the only way to serve this object.
+    assert db.images.docs[0]["tier"] == "hot"
+    assert db.images.docs[0]["score"] == 27.0
     assert stats["s3_only"] == 1
     assert stats["errors"] == 0
 
 
-def test_minio_down_uses_s3_copy_without_promote():
+def test_minio_down_low_score_s3_only():
     docs = [
         {
-            "name": "hot.png",
+            "name": "warm.png",
             "createdAt": datetime(2026, 1, 10),
-            "likes": 9,
+            "likes": 1,
+            "views": 2,
+            "last_viewed_at": datetime(2026, 1, 10),
             "tier": "cold",
         }
     ]
     db = FakeDB(docs)
     s3 = FakeS3Store()
-    s3.put_bytes("sb", "hot.png")
-    stats = tiering.run_once(
-        db, None, s3, FakeRedisStore(), cfg(), "mb", "sb"
-    )
+    s3.put_bytes("sb", "warm.png")
+    redis = FakeRedisStore()
+    stats = tiering.run_once(db, None, s3, redis, cfg(), "mb", "sb")
 
-    assert db.images.docs[0]["score"] == 27.0
-    assert db.images.docs[0]["tier"] == "s3"  # S3-only read, no MinIO to copy
+    # Below promote with a surviving copy: honest s3, no MinIO to copy to.
+    assert db.images.docs[0]["score"] == 5.0
+    assert db.images.docs[0]["tier"] == "s3"
     assert stats["s3_only"] == 1
     assert stats["errors"] == 0
+    assert "signedurl:warm.png" in redis.deleted
 
 def test_hot_to_s3_flip_invalidates_cache():
     docs = [
