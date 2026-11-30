@@ -55,8 +55,9 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   with `TIER_HALFLIFE_DAYS` exponential decay from `last_viewed_at`) and
   converges placement with hysteresis: score ≥ `TIER_PROMOTE` → `hot`
   (copied to S3, served S3-first); score < `TIER_DEMOTE` → `cold` (S3 copy
-  deleted, MinIO only); in between keeps placement (`s3` = S3 copy kept,
-  served MinIO-first). The worker never deletes from MinIO itself, so
+  deleted when a MinIO copy exists, MinIO only); in between keeps placement
+  (`s3` = S3 copy kept, served MinIO-first). A last surviving S3 copy is
+  never deleted: an S3-only object below promote stays `s3`. The worker never deletes from MinIO itself, so
   nothing it places ends up with no copy anywhere (out-of-band deletes
   are reported, not hidden); changed placements or tier preferences
   invalidate `signedurl:<obj>` in Redis. `tier` + `score` are stored on each doc and visible in

@@ -16,10 +16,11 @@ uvicorn app.main:app --reload --port 8000
 ```
 
 The API expects MongoDB, MinIO, and Redis to be reachable. AWS credentials are
-optional: without them hot promotion plus the S3 read paths are skipped
-(everything stays MinIO-only, `tier` converges to `cold`), but the service
-and the nightly tiering run still work and `/health` reports the missing
-pieces. The nightly job is `python3 -m app.tiering` via `cronjob.sh`
+optional: without them hot promotion plus the S3 read paths are skipped —
+everything is served MinIO-only, new promotions are skipped, and existing
+`hot` tiers persist until S3 returns (decayed scores still demote) — but the
+service and the nightly tiering run still work and `/health` reports the
+missing pieces. The nightly job is `python3 -m app.tiering` via `cronjob.sh`
 (00:00): it scores engagement and converges placement with hysteresis —
 see `TIER_*` below.
 
@@ -33,7 +34,9 @@ Configuration is read from the environment (see `../.env.example`):
 `VIEW_COOLDOWN_S`,
 `TIER_W_LIKES`, `TIER_W_VIEWS`, `TIER_HALFLIFE_DAYS`, `TIER_PROMOTE`,
 `TIER_DEMOTE` (score = `likes*W_L + views*W_V` with halflife decay;
-`hot` at/above promote, `cold` below demote, `s3` keeps a copy in between).
+`hot` at/above promote, `cold` below demote (S3 copy deleted only when a
+MinIO copy exists — an S3-only last copy is preserved as `s3`), `s3`
+keeps a copy in between).
 
 ## Tests
 
