@@ -799,10 +799,16 @@ def get_image_file(name: str, request: Request = None, format: str = "auto"):
     s3_configured = bool(
         os.getenv("AWS_ACCESS_KEY_ID") and os.getenv("AWS_SECRET_ACCESS_KEY")
     )
-    minio_missing = False
-    s3_missing = False
-    minio_unknown = minio_client is None
-    s3_unknown = s3_client is None and s3_configured
+    # Provenance is tracked per probed name: the variant's state must never
+    # decide the original's 404/503, and vice versa.
+    def fresh_flags():
+        return {
+            "minio_missing": False,
+            "s3_missing": False,
+            "minio_unknown": minio_client is None,
+            "s3_unknown": s3_client is None and s3_configured,
+        }
+
     minio_error = None
     serve_name = name
     if format == "auto":
@@ -818,9 +824,12 @@ def get_image_file(name: str, request: Request = None, format: str = "auto"):
             accept = ""
         if stored_variant and "image/webp" in accept.lower():
             serve_name = stored_variant
+    flags_by_target = {}
     for target in dict.fromkeys([serve_name, name]):
         # A missing variant falls back to the original: the variant is an
         # optimization, so its absence must never 404 a present original.
+        fl = fresh_flags()
+        flags_by_target[target] = fl
         if minio_client is not None:
             try:
                 stat = minio_client.stat_object(MINIO_BUCKET, target)
@@ -842,16 +851,16 @@ def get_image_file(name: str, request: Request = None, format: str = "auto"):
                 return StreamingResponse(minio_stream(), media_type=media_type, headers=headers)
             except S3Error as e:
                 if _s3_error_code(e) in _MISSING_S3_CODES:
-                    minio_missing = True
+                    fl["minio_missing"] = True
                 else:
                     # MinIO-side failure (denied, broken bucket, ...): S3 may
                     # still serve, but MinIO state is now unknown, not missing.
                     print(f"MinIO file read failed for {target!r}: {e}")
-                    minio_unknown = True
+                    fl["minio_unknown"] = True
                     minio_error = minio_error or e
             except Exception as e:
                 print(f"MinIO file read failed for {target!r}: {e}")
-                minio_unknown = True
+                fl["minio_unknown"] = True
                 minio_error = minio_error or e
 
         if s3_client is not None:
@@ -878,17 +887,25 @@ def get_image_file(name: str, request: Request = None, format: str = "auto"):
                 raise
             except Exception as e:
                 if _is_s3_not_found(e):
-                    s3_missing = True
+                    fl["s3_missing"] = True
                 else:
                     print(f"S3 file read failed for {target!r}: {e}")
-                    s3_unknown = True
+                    fl["s3_unknown"] = True
 
-    s3_absent = s3_missing or (s3_client is None and not s3_configured)
-    if minio_missing and s3_absent:
+    def proven_absent(fl) -> bool:
+        s3_absent = fl["s3_missing"] or (s3_client is None and not s3_configured)
+        return fl["minio_missing"] and s3_absent
+
+    def unknown(fl) -> bool:
+        return fl["minio_unknown"] or fl["s3_unknown"]
+
+    orig = flags_by_target[name]
+    variant = flags_by_target.get(serve_name) if serve_name != name else None
+    if proven_absent(orig) and (variant is None or proven_absent(variant)):
         raise HTTPException(status_code=404, detail="Image not found")
     if minio_error is not None:
         raise HTTPException(status_code=500, detail=f"MinIO error: {minio_error}")
-    if minio_unknown or s3_unknown:
+    if unknown(orig) or (variant is not None and unknown(variant)):
         raise HTTPException(status_code=503, detail="Storage not available")
     raise HTTPException(status_code=404, detail="Image not found")
 

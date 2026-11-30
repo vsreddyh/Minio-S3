@@ -1478,3 +1478,78 @@ def test_list_images_clamps_saving_without_variant(healthy_state):
     by_name = {d["name"]: d for d in main.list_images()}
     assert by_name["a.png"]["bytes_saved"] == 0
     assert by_name["b.png"]["bytes_saved"] == 300
+
+
+class FakeMinioSelective(FakeMinio):
+    """Per-name MinIO behavior: missing names 404, error names raise."""
+
+    def __init__(self, missing=(), errored=()):
+        self.missing = set(missing)
+        self.errored = set(errored)
+
+    def stat_object(self, bucket, name):
+        if name in self.errored:
+            raise RuntimeError("timeout")
+        if name in self.missing:
+            raise S3Error("NoSuchKey", "missing", "", "", "", None)
+        return SimpleNamespace(content_type="image/png")
+
+    def get_object(self, bucket, name):
+        if name in self.errored:
+            raise RuntimeError("timeout")
+        if name in self.missing:
+            raise S3Error("NoSuchKey", "missing", "", "", "", None)
+        return FakeBytesObj(b"bytes-for-" + name.encode())
+
+
+def test_file_variant_missing_original_timeout_is_500(healthy_state):
+    # Variant provably absent must not decide the outcome when the original
+    # probe itself errored: 500 with error evidence, never 404 (old code
+    # 404'd here via the shared minio_missing flag).
+    main.app.state.db = FakeDB([_doc_with_variant()])
+    main.app.state.minio_client = FakeMinioSelective(
+        missing=("a.webp",), errored=("a.png",)
+    )
+    main.app.state.s3_client = None
+
+    with pytest.raises(HTTPException) as exc:
+        main.get_image_file("a.png", _webp_req())
+    assert exc.value.status_code == 500
+
+
+def test_file_variant_error_original_missing_is_500(healthy_state):
+    # Mirror image: original provably missing, but the variant probe
+    # errored — error evidence outranks the missing original.
+    main.app.state.db = FakeDB([_doc_with_variant()])
+    main.app.state.minio_client = FakeMinioSelective(
+        missing=("a.png",), errored=("a.webp",)
+    )
+    main.app.state.s3_client = None
+
+    with pytest.raises(HTTPException) as exc:
+        main.get_image_file("a.png", _webp_req())
+    assert exc.value.status_code == 500
+
+
+def test_file_variant_unknown_no_error_is_503(healthy_state):
+    # MinIO never connected (no error evidence) + S3 proven missing on both
+    # targets: unknown, not 404.
+    main.app.state.db = FakeDB([_doc_with_variant()])
+    main.app.state.minio_client = None
+    main.app.state.s3_client = FakeS3File({})
+
+    with pytest.raises(HTTPException) as exc:
+        main.get_image_file("a.png", _webp_req())
+    assert exc.value.status_code == 503
+
+
+def test_file_both_variants_missing_is_404(healthy_state):
+    main.app.state.db = FakeDB([_doc_with_variant()])
+    main.app.state.minio_client = FakeMinioSelective(
+        missing=("a.png", "a.webp")
+    )
+    main.app.state.s3_client = None
+
+    with pytest.raises(HTTPException) as exc:
+        main.get_image_file("a.png", _webp_req())
+    assert exc.value.status_code == 404
