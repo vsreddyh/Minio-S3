@@ -360,8 +360,9 @@ def _caller_identity(request: Request) -> str:
     real client IP just left of the proxy chain, so a spoofed leftmost
     entry can never be selected. Proxies must append (the default), not
     blindly pass client headers through. Behind NAT (or the "anonymous"
-    fallback) several humans can share one id: a known pre-auth
-    limitation, fixed properly by sign-in (issue #14).
+    fallback) several humans can share one id. This identity now feeds
+    the anonymous view cooldown only; likes are per signed-in user (#14),
+    so proxy tuning here must not be read as like-identity tuning.
     """
     client = getattr(request, "client", None) if request else None
     peer = getattr(client, "host", None) or "anonymous"
@@ -1082,6 +1083,19 @@ def record_view(name: str, request: Request):
     return ViewResponse(name=name, views=_display_views(updated))
 
 
+def _read_doc_or_503(name: str):
+    """find_one that maps driver errors to 503 (half-reachable Mongo).
+
+    Like/register/login/listings all report DB trouble as 503, never 5xx;
+    callers keep the 404-on-missing check themselves.
+    """
+    try:
+        return app.state.db.images.find_one({"name": name}, {"_id": 0})
+    except Exception as e:
+        print(f"image read failed for {name!r}: {e}")
+        raise HTTPException(status_code=503, detail="Database not available")
+
+
 def _apply_like_update(name: str, caller: str, like: bool) -> None:
     """Conditional like/unlike write, tolerating hand-corrupted docs.
 
@@ -1103,7 +1117,7 @@ def _apply_like_update(name: str, caller: str, like: bool) -> None:
         return
     except Exception:
         pass
-    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
+    doc = _read_doc_or_503(name)
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
     voters = _voter_ids(doc.get("liked_by"))
@@ -1114,7 +1128,7 @@ def _apply_like_update(name: str, caller: str, like: bool) -> None:
 
 
 def _like_status(name: str, caller: str) -> LikeResponse:
-    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
+    doc = _read_doc_or_503(name)
     if doc is None:
         # Deleted between the existence check and this read.
         raise HTTPException(status_code=404, detail="Image not found")
@@ -1154,7 +1168,7 @@ def like_image(name: str, request: Request):
     if app.state.db is None:
         raise HTTPException(status_code=503, detail="Database not available")
     caller = auth.require_user(request)
-    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
+    doc = _read_doc_or_503(name)
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
     if caller in _voter_ids(doc.get("liked_by")):
@@ -1172,7 +1186,7 @@ def unlike_image(name: str, request: Request):
     if app.state.db is None:
         raise HTTPException(status_code=503, detail="Database not available")
     caller = auth.require_user(request)
-    doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
+    doc = _read_doc_or_503(name)
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
     if caller not in _voter_ids(doc.get("liked_by")):
@@ -1229,8 +1243,10 @@ def login_user(body: LoginIn):
     except Exception as e:
         print(f"user lookup failed for {body.username!r}: {e}")
         raise HTTPException(status_code=503, detail="Database not available")
-    if doc is None or not auth.verify_password(
-        doc.get("password_hash"), body.password
+    if (
+        doc is None
+        or auth.is_reserved_username(doc.get("username"))
+        or not auth.verify_password(doc.get("password_hash"), body.password)
     ):
         # Same message either way: don't reveal which half was wrong.
         raise HTTPException(status_code=401, detail="Invalid username or password")

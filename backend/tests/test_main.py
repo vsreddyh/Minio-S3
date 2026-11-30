@@ -1808,3 +1808,65 @@ def test_index_retry_on_register(healthy_state, capsys):
     assert out.username == "ruth"
     assert main.auth._index_ready["users"] is True
     assert main.app.state.db.users._index_created is True
+
+
+def test_reserved_username_token_rejected(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+    # A token minted before the reservation (or hand-crafted) for a
+    # reserved name must not authenticate, even with a valid signature.
+    # (_user_token call pins the test JWT secret.)
+    _user_token("alice")
+    import jwt as pyjwt
+
+    forged = pyjwt.encode({"sub": "anon"}, "test-secret", algorithm="HS256")
+    req = SimpleNamespace(
+        headers={"authorization": f"Bearer {forged}"},
+        client=SimpleNamespace(host="1.1.1.1"),
+    )
+    with pytest.raises(HTTPException) as exc:
+        main.like_image("a.png", req)
+    assert exc.value.status_code == 401
+
+
+def test_reserved_username_login_rejected(healthy_state):
+    main.app.state.db = FakeDB([])
+    main.app.state.db.users.insert_one(
+        {
+            "username": "anonymous",
+            "password_hash": main.auth.hash_password("password123"),
+            "createdAt": "2026-01-01T00:00:00",
+        }
+    )
+    with pytest.raises(HTTPException) as exc:
+        main.login_user(
+            main.LoginIn(username="anonymous", password="password123")
+        )
+    assert exc.value.status_code == 401
+
+
+class BoomFindCollection(FakeCollection):
+    def find_one(self, *args, **kwargs):
+        raise RuntimeError("mongo timeout")
+
+
+def test_like_read_failure_is_503(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+    main.app.state.db.images = BoomFindCollection(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        main.like_image("a.png", _req())
+    assert exc.value.status_code == 503
+
+    with pytest.raises(HTTPException) as exc:
+        main._like_status("a.png", "alice")
+    assert exc.value.status_code == 503
+
+    with pytest.raises(HTTPException) as exc:
+        main.unlike_image("a.png", _req())
+    assert exc.value.status_code == 503

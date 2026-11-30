@@ -112,7 +112,9 @@ def require_user(request: Request | None) -> str:
         if scheme.lower() == "bearer" and token.strip()
         else None
     )
-    if username is None:
+    # Reserved names can exist from before the reservation (or a token
+    # minted then): never honor them, even with a valid signature.
+    if username is None or is_reserved_username(username):
         raise HTTPException(status_code=401, detail="Authentication required")
     return username
 

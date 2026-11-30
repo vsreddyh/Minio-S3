@@ -58,7 +58,8 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   card with live count — optimistic increment, rollback on API error. Liked
   state and bearer token persist per signed-in user in `localStorage`
   (`minios3:liked:<username>`, one-time carry-over from the pre-auth key,
-  then deleted); anonymous viewers get a per-browser `:anon` set. Cards render a
+  then deleted); anonymous viewers are prompted to sign in instead of
+  toggling, so nothing is stored for them. Cards render a
   `<picture>` element with the WebP `variant_url` source and original-format
   `<img>` fallback.
   Sort toggle: Recent (newest first) vs Top (likes desc, views break ties —

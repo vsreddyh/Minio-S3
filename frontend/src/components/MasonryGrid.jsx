@@ -21,22 +21,23 @@ const loadLiked = (username) => {
         return new Set(arr.filter((x) => typeof x === 'string' && x));
       }
     }
-    // One-time carry-over from the pre-auth global key: migrate it to the
-    // first signed-in account, then delete it so later accounts on a
-    // shared browser don't inherit someone else's hearts.
+    // One-time carry-over from the pre-auth global key: parse and persist
+    // to this account first, and only then delete the legacy key — a
+    // corrupt legacy value or a failed write must not destroy hearts.
     if (username) {
       const legacy = localStorage.getItem('minios3:liked');
       if (legacy) {
         try {
-          localStorage.removeItem('minios3:liked');
+          const arr = JSON.parse(legacy);
+          if (Array.isArray(arr)) {
+            const carried = new Set(arr.filter((x) => typeof x === 'string' && x));
+            localStorage.setItem(key, JSON.stringify([...carried]));
+            localStorage.removeItem('minios3:liked');
+            return carried;
+          }
         } catch {
-          // Ignore storage errors; worst case the next account carries over.
-        }
-        const arr = JSON.parse(legacy);
-        if (Array.isArray(arr)) {
-          const carried = new Set(arr.filter((x) => typeof x === 'string' && x));
-          localStorage.setItem(key, JSON.stringify([...carried]));
-          return carried;
+          // Corrupt legacy value or unwritable storage: leave everything
+          // as-is and start this account fresh.
         }
       }
     }
