@@ -20,20 +20,26 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   (`original_sha256`, sparse-unique indexed): re-uploading the same bytes
   returns the canonical object instead of storing another copy. Upgrading
   an existing DB: backfill hashes and converge any legacy duplicates with
-  `docker compose exec backend python3 -m app.sha256_backfill` (merges
-  engagement — earliest-created doc keeps the hash with summed views,
-  canonical voters, most-recent view time and carried-forward score/tier
-  (a dead keeper never absorbs a live duplicate: the live copy wins).
-  Hashing always proceeds; merge and prune additionally require a
-  reachable S3, because S3 absence is unprovable without one — stale
-  copies from a credentialed period survive cred removal with a cold
-  tier, so without S3 the run defers duplicates/prunes as `skipped`
-  instead of risking orphans or deleting S3-servable docs. With S3
-  reachable: deletes verified-unreferenced copies including S3 ones;
-  `--prune-missing` additionally drops hashless docs whose objects are
-  proven gone from every reachable store — S3-only originals are kept,
-  never pruned, and surviving S3 variants are deleted verified before
-  pruning so no orphan is left). Photographic uploads also yield a WebP variant
+  `docker compose exec backend python3 -m app.sha256_backfill` (hashing
+  always proceeds and is non-destructive: unhashable docs are left
+  unhashed with their variants untouched. Convergence additionally
+  requires a reachable S3, because S3 absence is unprovable without
+  one — stale copies from a credentialed period survive cred removal
+  with a cold tier, so without S3 the run defers duplicates/prunes as
+  `skipped` instead of risking orphans or deleting S3-servable docs.
+  With S3 reachable: both sides' bytes are hashed and compared before
+  anything is deleted — a shared digest with different real bytes only
+  gets its labels fixed, never merged; true duplicates merge engagement
+  into the earliest-created doc (summed views, canonical voters,
+  most-recent view time, carried-forward score/tier; a dead keeper never
+  absorbs a live duplicate) and delete verified-unreferenced copies
+  including S3 ones; `--prune-missing` additionally drops hashless docs
+  whose objects are proven gone from every reachable store — S3-only
+  originals are kept, never pruned, and surviving S3 variants are
+  deleted verified before pruning so no orphan is left. Exit status is
+  the re-run gate: 0 converged, 1 errors, 2 deferred work remains —
+  re-run with S3 reachable until `skipped==0` and the exit is 0 before
+  relying on the unique upload index). Photographic uploads also yield a WebP variant
   (`<stem>.webp`, `WEBP_QUALITY`, default 80) stored alongside the original
   when it is smaller; `variant` + `bytes_saved` are tracked per doc.
 - `GET /images` resolves each image to a presigned URL: Redis → tier-aware

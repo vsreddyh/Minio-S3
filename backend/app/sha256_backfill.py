@@ -14,19 +14,26 @@ survives anywhere reachable: the original is checked in MinIO *and* S3
 both stores too and any surviving S3 variant is deleted verified before
 the doc is pruned, so no "<stem>.webp" orphan is left behind.
 
-Identical bytes under two docs are converged, not duplicated: the
-earliest-created doc keeps the hash and absorbs the other's engagement
+Identical bytes under two docs are converged, not duplicated: both sides'
+bytes are hashed and compared before anything is deleted, so a shared
+digest from a hand-edit/restore with different real bytes only gets its
+labels fixed (counted as an error, never merged). True duplicates keep
+the earliest-created doc as keeper and absorb the other's engagement
 (canonical voter set, summed views, most-recent last_viewed_at,
 earliest createdAt, higher score/tier carried forward); the duplicate
 doc is deleted along with its unreferenced MinIO objects (and S3 copies
 when reachable). Keeper choice is by earliest createdAt (not find()
 order), so repeated runs converge identically — except a dead keeper
-never absorbs a live duplicate: when the keeper's original is provably
-gone everywhere while the duplicate's survives, the live duplicate
-becomes the keeper instead of being deleted. Unknown liveness (store
-outage) always skips the merge for a later run. Safe to re-run; already
-hashed docs are checked for duplicates too. Prints a summary and exits
-nonzero on errors.
+never absorbs a live duplicate: when the keeper's bytes are provably
+gone everywhere while the duplicate's survive, the live duplicate
+becomes the keeper instead of being deleted. Unknown bytes (store
+outage) always skip the merge for a later run. Safe to re-run; already
+hashed docs are checked for duplicates too.
+
+Exit status: 0 converged, 1 errors, 2 deferred work remains
+(skipped>0: duplicates or prunes awaiting a reachable S3). Re-run with
+S3 reachable until skipped==0 and the exit is 0 before relying on the
+unique upload index.
 """
 
 import hashlib
@@ -72,80 +79,124 @@ def _minio_missing(err) -> bool:
     return getattr(err, "code", None) in _MISSING_S3_CODES
 
 
-def _check_minio(minio_client, bucket, name):
-    """Tri-state MinIO presence: True / False (provably absent) / None (unknown).
+def _read_digest(minio_client, minio_bucket, s3_client, s3_bucket, name):
+    """Hash an object's bytes for merge verification: MinIO first, S3 fallback.
 
-    Unknown covers a missing client and non-missing errors (outage,
-    denial). Callers must not act on unknown.
+    Returns (digest, status) with status ok/missing/unknown. missing means
+    provably absent from every reachable store; unknown covers outages,
+    denials, and an unverifiable S3 side (no usable client). Never raises.
     """
-    if minio_client is None:
-        return None
+    minio_unknown = False
     try:
-        minio_client.stat_object(bucket, name)
-        return True
+        obj = minio_client.get_object(minio_bucket, name)
+        try:
+            return hashlib.sha256(obj.read()).hexdigest(), "ok"
+        finally:
+            try:
+                obj.close()
+                obj.release_conn()
+            except Exception:
+                pass
     except Exception as e:
-        if _s3_error_code(e) in _MISSING_S3_CODES:
-            return False
-        return None
-
-
-def _original_live(minio_client, minio_bucket, s3_client, s3_bucket, doc):
-    """Tri-state: is doc's original servable from any reachable store?
-
-    True = present in MinIO or S3. False = provably absent in every
-    reachable store. None = unknown (an outage or denial anywhere could
-    hide a copy). Callers must not delete on None.
-    """
-    name = (doc or {}).get("name")
-    if not isinstance(name, str) or not name:
-        return None
-    try:
-        present_minio = _check_minio(minio_client, minio_bucket, name)
-    except Exception:
-        present_minio = None
-    if present_minio is True:
-        return True
+        if not _minio_missing(e):
+            minio_unknown = True
     if s3_client is not None and s3_bucket:
-        present_s3 = _check_s3(s3_client, s3_bucket, name)
-    else:
-        # No usable S3 client: S3 state is unknown — even for a cold/unset
-        # tier and even without configured creds. Copies from an earlier
-        # credentialed period survive cred removal (tiering never deletes
-        # S3 without a client, and rewrites the tier to cold), so absence
-        # is unprovable from the doc alone. Callers keep/skip on None.
-        present_s3 = None
-    if present_s3 is True:
-        return True
-    if present_minio is None or present_s3 is None:
-        return None
-    return False
+        try:
+            resp = s3_client.get_object(Bucket=s3_bucket, Key=name)
+            body = resp.get("Body") if isinstance(resp, dict) else None
+            data = body.read() if body is not None and hasattr(body, "read") else None
+            if data is None:
+                return None, "unknown"
+            return hashlib.sha256(data).hexdigest(), "ok"
+        except Exception as e:
+            if _s3_error_code(e) in _MISSING_S3_CODES:
+                return (None, "unknown") if minio_unknown else (None, "missing")
+            return None, "unknown"
+    return (None, "unknown")
 
 
-def _merge_direction(db, keeper_name, dup, minio_client, minio_bucket,
-                     s3_client, s3_bucket):
-    """Pick the merge direction that keeps a live copy.
+def _resolve_duplicate(db, digest, keeper_name, dup_name, dup_digest, dup_status,
+                       minio_client, minio_bucket, s3_client, s3_bucket, stats):
+    """Decide a digest duplicate's fate by reading both sides' bytes.
 
-    Returns (\"keeper\"|\"dup\"|\"ghost\"|None, keeper_doc). Earliest-created
-    doc is preferred, but a dead keeper must never absorb a live
-    duplicate: when the keeper's original is provably gone everywhere and
-    the duplicate's survives, the duplicate becomes the keeper so only
-    already-absent bytes are deleted. None means liveness is unknown —
-    the merge must be skipped and retried later.
+    Returns (action, keeper_doc, keeper_digest) where action is:
+      "skip"     — S3 unreachable, or either side unreadable; retry later.
+      "ghost"    — recorded keeper doc is gone; caller re-points seen.
+      "keeper"   — merge dup into keeper (keeper live with verified bytes,
+                   or both copies provably gone so deletes are no-ops).
+      "dup"      — merge keeper into dup (keeper provably gone, dup live).
+      "mismatch" — real bytes disagree with the claimed digest; the caller
+                   fixes labels and never merges.
+    No bytes are deleted here. "skip" counts stats["skipped"]. Never raises.
     """
-    keeper = db.images.find_one({"name": keeper_name})
-    if keeper is None:
-        return "ghost", None
-    keeper_live = _original_live(minio_client, minio_bucket, s3_client, s3_bucket, keeper)
-    dup_live = _original_live(minio_client, minio_bucket, s3_client, s3_bucket, dup)
-    if keeper_live is True:
-        return "keeper", keeper
-    if keeper_live is False and dup_live is True:
-        return "dup", keeper
-    if keeper_live is False and dup_live is False:
+    if not (s3_client and s3_bucket):
+        print(f"WARNING: skipping merge of {dup_name!r}: S3 unreachable or "
+              f"unconfigured; retry when connected")
+        stats["skipped"] += 1
+        return "skip", None, None
+    keeper_doc = db.images.find_one({"name": keeper_name})
+    if keeper_doc is None:
+        return "ghost", None, None
+    keeper_digest, keeper_status = _read_digest(
+        minio_client, minio_bucket, s3_client, s3_bucket, keeper_name)
+    if keeper_status == "unknown" or dup_status == "unknown":
+        print(f"WARNING: cannot verify bytes for merge of {dup_name!r}; keeping both docs")
+        stats["skipped"] += 1
+        return "skip", keeper_doc, keeper_digest
+    if keeper_status == "missing" and dup_status == "missing":
         # Both copies gone: converge the docs anyway; every delete below
         # is a verified no-op, so nothing servable is lost.
-        return "keeper", keeper
-    return None, keeper
+        return "keeper", keeper_doc, keeper_digest
+    if keeper_status == "missing":
+        # Dead keeper must not absorb the sole surviving copy.
+        return "dup", keeper_doc, keeper_digest
+    if dup_status == "missing":
+        return "keeper", keeper_doc, keeper_digest
+    # Both readable: trust bytes, not labels. A shared digest from a
+    # hand-edit/restore with different real bytes must never delete
+    # unique bytes.
+    if keeper_digest == digest and dup_digest == digest:
+        return "keeper", keeper_doc, keeper_digest
+    return "mismatch", keeper_doc, keeper_digest
+
+
+def _reconcile_hash_mismatch(db, digest, keeper_name, keeper_doc, keeper_digest,
+                             dup_name, dup_digest, dup_hash_stored, stats, seen):
+    """Stored digest disagrees with real bytes: fix labels, never merge.
+
+    Sets each mislabeled side's original_sha256 to its actual bytes,
+    re-points seen, and counts one error for operator attention. Never
+    deletes bytes or docs; a later run converges what is truly identical.
+    Never raises.
+    """
+    print(f"ERROR: hash mismatch around {digest!r}: {keeper_name!r} actually "
+          f"hashes to {keeper_digest!r}, {dup_name!r} to {dup_digest!r}; "
+          f"fixing labels, not merging")
+    try:
+        if keeper_digest != digest:
+            db.images.update_one(
+                {"name": keeper_name}, {"$set": {"original_sha256": keeper_digest}})
+    except Exception as e:
+        print(f"ERROR: could not fix hash for {keeper_name!r}: {e}")
+    if dup_hash_stored:
+        try:
+            if dup_digest != digest:
+                db.images.update_one(
+                    {"name": dup_name}, {"$set": {"original_sha256": dup_digest}})
+        except Exception as e:
+            print(f"ERROR: could not fix hash for {dup_name!r}: {e}")
+    # Drop the stale digest link when the keeper no longer claims it (hand
+    # the digest to the dup when it still does); index each doc under its
+    # actual digest without clobbering an existing live keeper.
+    if keeper_digest != digest and seen.get(digest) == keeper_name:
+        if dup_digest == digest:
+            seen[digest] = dup_name
+        else:
+            seen.pop(digest, None)
+    seen.setdefault(keeper_digest, keeper_name)
+    if dup_hash_stored:
+        seen.setdefault(dup_digest, dup_name)
+    stats["errors"] += 1
 
 
 def _doc_variant(doc):
@@ -384,27 +435,36 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
             # Already hashed — but a duplicate hash is still a duplicate:
             # keep the earliest live doc as keeper and converge the rest, so a
             # later _ensure_upload_index stops failing on duplicate keys.
-            # Liveness decides the direction: a dead keeper must not absorb
-            # the sole surviving copy (that would turn one live copy into
-            # zero); the live duplicate becomes the keeper instead.
-            keeper = seen.get(d["original_sha256"])
+            # Both sides' bytes are hashed first: a shared digest from a
+            # hand-edit/restore with different real bytes must never delete
+            # unique bytes, and a dead keeper must not absorb the sole
+            # surviving copy.
+            claimed = d["original_sha256"]
+            keeper = seen.get(claimed)
             if keeper is not None and keeper != name:
-                direction, keeper_doc = _merge_direction(
-                    db, keeper, d, minio_client, minio_bucket, s3_client, s3_bucket)
-                if direction is None:
-                    print(f"WARNING: cannot verify liveness for merge of {name!r}; keeping both docs")
-                    stats["skipped"] += 1
-                    continue
-                if direction == "ghost":
-                    seen[d["original_sha256"]] = name
+                dup_digest, dup_status = _read_digest(
+                    minio_client, minio_bucket, s3_client, s3_bucket, name)
+                action, keeper_doc, keeper_digest = _resolve_duplicate(
+                    db, claimed, keeper, name, dup_digest, dup_status,
+                    minio_client, minio_bucket, s3_client, s3_bucket, stats)
+                if action == "ghost":
+                    seen[claimed] = name
                     stats["already"] += 1
                     continue
-                if direction == "dup":
+                if action == "skip":
+                    continue
+                if action == "mismatch":
+                    _reconcile_hash_mismatch(
+                        db, claimed, keeper, keeper_doc, keeper_digest,
+                        name, dup_digest, True, stats, seen)
+                    stats["already"] += 1
+                    continue
+                if action == "dup":
                     print(f"INFO: keeper {keeper!r} is gone; {name!r} (live copy) becomes keeper")
                     if _merge_into_keeper(db, name, keeper_doc, minio_client, minio_bucket,
                                           s3_client, s3_bucket, stats):
                         stats["merged"] += 1
-                        seen[d["original_sha256"]] = name
+                        seen[claimed] = name
                     continue
                 if _merge_into_keeper(db, keeper, d, minio_client, minio_bucket, s3_client, s3_bucket, stats):
                     stats["merged"] += 1
@@ -440,7 +500,7 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
                 s3_orig = _check_s3(s3_client, s3_bucket, name)
                 s3_var = _check_s3(s3_client, s3_bucket, variant_key) if variant_key else False
             else:
-                # No usable S3 client: unknown (see _original_live). Never
+                # No usable S3 client: unknown (see _read_digest). Never
                 # assume absent: stale copies from a credentialed period
                 # survive with a cold tier and no configured creds.
                 s3_orig = None
@@ -451,19 +511,25 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
                 continue
             if s3_orig is None or s3_var is None:
                 print(f"WARNING: cannot verify S3 state for {name!r}; keeping doc")
+                stats["skipped" if prune_missing else "missing_objects"] += 1
+                continue
+            if not prune_missing:
+                # Default run is non-destructive: the doc keeps pointing at
+                # its variant, so variant bytes stay referenced and must not
+                # be touched here.
+                print(f"WARNING: object missing for {name!r}; leaving unhashed")
+                print("  (re-run with --prune-missing to delete such dead docs)")
                 stats["missing_objects"] += 1
                 continue
+            # Prune path only: the doc goes away, so its claimed variant
+            # must be deleted verified first (MinIO and S3) to avoid
+            # leaving an unreferenced "<stem>.webp" behind.
             if variant_key:
                 if not _minio_delete_verified(minio_client, minio_bucket, variant_key, stats, f"prune of {name!r}"):
                     continue
                 if s3_client is not None and s3_bucket:
                     if not _s3_delete_verified(s3_client, s3_bucket, variant_key, stats, f"prune of {name!r}"):
                         continue
-            if not prune_missing:
-                print(f"WARNING: object missing for {name!r}; leaving unhashed")
-                print("  (re-run with --prune-missing to delete such dead docs)")
-                stats["missing_objects"] += 1
-                continue
             try:
                 db.images.delete_one({"name": name})
                 stats["pruned"] += 1
@@ -474,19 +540,25 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
             continue
         keeper = seen.get(digest)
         if keeper is not None and keeper != name:
-            # Same liveness rule as the already-hashed path above: d was
-            # just read from MinIO so its copy is live; if the recorded
-            # keeper is dead, d becomes the keeper instead of being
-            # deleted. d still needs its hash stored afterwards.
-            direction, keeper_doc = _merge_direction(
-                db, keeper, d, minio_client, minio_bucket, s3_client, s3_bucket)
-            if direction is None:
-                print(f"WARNING: cannot verify liveness for merge of {name!r}; leaving hashless")
-                stats["skipped"] += 1
+            # d was just read from MinIO, so its digest is true and its copy
+            # is live. Verify the recorded keeper the same way before
+            # deleting anything: a mislabeled keeper must be relabeled (not
+            # merged into), and a dead keeper yields to d.
+            action, keeper_doc, keeper_digest = _resolve_duplicate(
+                db, digest, keeper, name, digest, "ok",
+                minio_client, minio_bucket, s3_client, s3_bucket, stats)
+            if action == "skip":
                 continue
-            if direction == "ghost":
+            if action == "ghost":
                 seen[digest] = name
-            elif direction == "dup":
+            elif action == "mismatch":
+                # Keeper mislabeled (d is true by construction): fix the
+                # keeper, then store d's hash normally below.
+                _reconcile_hash_mismatch(
+                    db, digest, keeper, keeper_doc, keeper_digest,
+                    name, digest, False, stats, seen)
+                seen[digest] = name
+            elif action == "dup":
                 print(f"INFO: keeper {keeper!r} is gone; {name!r} (live copy) becomes keeper")
                 if _merge_into_keeper(db, name, keeper_doc, minio_client, minio_bucket,
                                       s3_client, s3_bucket, stats):
@@ -546,6 +618,23 @@ def build_clients():
     return db, minio_client, s3_client
 
 
+def _exit_code(stats) -> int:
+    """Exit status for the backfill run: 0 converged, 1 errors, 2 deferred.
+
+    Deferred work (skipped duplicates/prunes awaiting a reachable S3) is
+    not an error, but scripting the upgrade must not proceed to the
+    unique index while it remains: exit 2 is the re-run gate. Re-run with
+    S3 reachable until skipped==0 and the exit is 0.
+    """
+    if stats.get("errors"):
+        return 1
+    if stats.get("skipped"):
+        print("deferred work remains (skipped>0): re-run with S3 reachable "
+              "until skipped==0 before relying on the unique index")
+        return 2
+    return 0
+
+
 def main(argv=None) -> int:
     prune = "--prune-missing" in (argv if argv is not None else sys.argv[1:])
     if prune:
@@ -554,14 +643,14 @@ def main(argv=None) -> int:
         db, minio_client, s3_client = build_clients()
     except Exception as e:
         print(f"ERROR: services unreachable, aborting backfill: {e}")
-        return 2
+        return 1
     stats = backfill_missing_hashes(
         db, minio_client, os.getenv("MINIO_BUCKET", "newbucket"),
         s3_client, os.getenv("AWS_S3_BUCKET", "minioands3"),
         prune_missing=prune,
     )
     print(f"sha256 backfill done: {stats}")
-    return 0 if stats["errors"] == 0 else 1
+    return _exit_code(stats)
 
 
 if __name__ == "__main__":
