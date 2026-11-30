@@ -23,6 +23,7 @@ from botocore.exceptions import ClientError
 import redis
 
 from .schemas import Image, ImageOut, LikeResponse, ViewResponse
+from .tiering import _aws_region, _redis_url
 
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://admin:password123@localhost:27017")
@@ -35,10 +36,10 @@ MINIO_BUCKET = os.getenv("MINIO_BUCKET", "newbucket")
 # AWS S3 Configuration (fallback)
 AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")
 AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
-AWS_REGION = os.getenv("AWS_REGION", "us-west-2")
+AWS_REGION = _aws_region()
 AWS_S3_BUCKET = os.getenv("AWS_S3_BUCKET", "minioands3")
-# Redis configuration
-REDIS_URL = os.getenv("REDIS_URL", "redis://:redispassword123@localhost:6379/0")
+# Redis configuration (explicit URL else legacy host/port/password vars)
+REDIS_URL = _redis_url()
 # print(f"AWS S3 Config: {AWS_ACCESS_KEY_ID}, {AWS_REGION}, {AWS_S3_BUCKET}")
 
 # Likes rate limit: max state-changing like/unlike actions per caller per window.
@@ -168,6 +169,42 @@ def startup_db_client():
 
     _ensure_likes_fields()
     _ensure_views_fields()
+    _ensure_tiering_fields()
+
+
+def _ensure_tiering_fields() -> None:
+    """Persisted defaults for docs predating the tiering worker (#11).
+
+    tier not in (hot/s3/cold) -> cold; score missing/wrong-typed/negative
+    -> 0.0. Best-effort; never breaks startup. The worker recomputes real
+    values on its next run.
+    """
+    db = getattr(app.state, "db", None)
+    if db is None:
+        return
+    try:
+        docs = list(db.images.find({}, {"_id": 0}))
+    except Exception:
+        return
+    for d in docs:
+        tier = d.get("tier")
+        score = d.get("score")
+        clean_tier = tier if tier in ("hot", "s3", "cold") else "cold"
+        clean_score = (
+            score
+            if isinstance(score, (int, float))
+            and not isinstance(score, bool)
+            and score >= 0
+            else 0.0
+        )
+        if tier != clean_tier or score != clean_score:
+            try:
+                db.images.update_one(
+                    {"name": d["name"]},
+                    {"$set": {"tier": clean_tier, "score": float(clean_score)}},
+                )
+            except Exception:
+                pass
 
 
 def _ensure_views_fields() -> None:
@@ -564,15 +601,28 @@ def list_images():
         elif not isinstance(created, datetime):
             print(f"skipping image doc with bad createdAt: {name!r}")
             continue
-        # Displayed counts match the write paths even for legacy or
-        # hand-corrupted docs (see _display_likes/_display_views); never
-        # fails the listing.
+        # Displayed engagement matches the write paths even for legacy or
+        # hand-corrupted docs; never fails the listing. Tier/score are the
+        # worker's placement signal (#11): default cold/0.0 until it runs.
         d["likes"] = _display_likes(d)
         d["views"] = _display_views(d)
         viewed = d.get("last_viewed_at")
         d["last_viewed_at"] = (
             viewed if viewed is None or isinstance(viewed, datetime) else None
         )
+        tier = d.get("tier")
+        d["tier"] = tier if tier in ("hot", "s3", "cold") else "cold"
+        score = d.get("score")
+        d["score"] = (
+            score
+            if isinstance(score, (int, float))
+            and not isinstance(score, bool)
+            and score >= 0
+            else 0.0
+        )
+        # Tier-aware resolution: hot images are S3-first (MinIO fallback);
+        # everything else stays MinIO-first (S3 fallback).
+        prefer_s3 = d["tier"] == "hot"
         url = None
         try:
             key = cache_key(name)
@@ -590,31 +640,56 @@ def list_images():
             kept.append(d)
             continue
 
-        # compute signed URL
+        # compute signed URL (tier-aware order; fall back to the other store)
         try:
             object_exists_in_minio = False
             if minio_client:
                 try:
                     minio_client.stat_object(MINIO_BUCKET, name)
                     object_exists_in_minio = True
-                except S3Error:
+                except Exception:
+                    # Missing object OR unreachable MinIO: either way MinIO
+                    # can't serve it, so fall through to the S3 check.
                     object_exists_in_minio = False
 
-            if minio_client and object_exists_in_minio:
-                url = minio_client.presigned_get_object(
-                    MINIO_BUCKET, name, expires=timedelta(hours=1)
-                )
-            elif s3_client:
-                url = s3_client.generate_presigned_url(
-                    "get_object",
-                    Params={
-                        "Bucket": AWS_S3_BUCKET,
-                        "Key": f"{name}",
-                    },
-                    ExpiresIn=3600,
-                )
+            object_exists_in_s3 = False
+            if s3_client:
+                try:
+                    s3_client.head_object(Bucket=AWS_S3_BUCKET, Key=name)
+                    object_exists_in_s3 = True
+                except Exception:
+                    object_exists_in_s3 = False
+
+            if prefer_s3:
+                if s3_client and object_exists_in_s3:
+                    url = s3_client.generate_presigned_url(
+                        "get_object",
+                        Params={
+                            "Bucket": AWS_S3_BUCKET,
+                            "Key": f"{name}",
+                        },
+                        ExpiresIn=3600,
+                    )
+                elif minio_client and object_exists_in_minio:
+                    url = minio_client.presigned_get_object(
+                        MINIO_BUCKET, name, expires=timedelta(hours=1)
+                    )
             else:
-                url = None
+                if minio_client and object_exists_in_minio:
+                    url = minio_client.presigned_get_object(
+                        MINIO_BUCKET, name, expires=timedelta(hours=1)
+                    )
+                elif s3_client and object_exists_in_s3:
+                    url = s3_client.generate_presigned_url(
+                        "get_object",
+                        Params={
+                            "Bucket": AWS_S3_BUCKET,
+                            "Key": f"{name}",
+                        },
+                        ExpiresIn=3600,
+                    )
+                else:
+                    url = None
         except Exception as e:
             print(f"Error generating signed URL: {e}")
             url = None
@@ -634,33 +709,113 @@ def list_images():
 
 @app.get("/images/file/{name}")
 def get_image_file(name: str):
-    """Return the image bytes by object name from MinIO only."""
+    """Return the image bytes by object name: MinIO first, S3 fallback.
+
+    The S3 fallback serves tier-`s3` survivors whose MinIO copy is gone.
+    404 only when every checked store provably lacks the object (an
+    unconfigured S3 counts as lacking it — nothing of ours could be
+    there). 503 when a needed store can't be verified (never connected
+    or errored opaquely). 500 when a MinIO mid-request failure can't be
+    compensated by S3; 503 when a needed store can't be verified or no
+    storage backend is available at all.
+    """
     minio_client = getattr(app.state, "minio_client", None)
-    if minio_client is None:
+    s3_client = getattr(app.state, "s3_client", None)
+    if minio_client is None and s3_client is None:
         raise HTTPException(status_code=503, detail="Storage not available")
 
-    try:
-        stat = minio_client.stat_object(MINIO_BUCKET, name)
-        obj = minio_client.get_object(MINIO_BUCKET, name)
+    # S3 without creds was never usable, so it cannot hide a copy of ours.
+    s3_configured = bool(
+        os.getenv("AWS_ACCESS_KEY_ID") and os.getenv("AWS_SECRET_ACCESS_KEY")
+    )
+    minio_missing = False
+    s3_missing = False
+    minio_unknown = minio_client is None
+    s3_unknown = s3_client is None and s3_configured
+    minio_error = None
+    if minio_client is not None:
+        try:
+            stat = minio_client.stat_object(MINIO_BUCKET, name)
+            obj = minio_client.get_object(MINIO_BUCKET, name)
 
-        def minio_stream():
-            try:
-                for chunk in obj.stream(32 * 1024):
-                    yield chunk
-            finally:
-                obj.close()
-                obj.release_conn()
+            def minio_stream():
+                try:
+                    for chunk in obj.stream(32 * 1024):
+                        yield chunk
+                finally:
+                    obj.close()
+                    obj.release_conn()
 
-        media_type = getattr(stat, "content_type", None) or "application/octet-stream"
-        headers = {"Content-Disposition": f'inline; filename="{name}"'}
-        return StreamingResponse(minio_stream(), media_type=media_type, headers=headers)
-    except S3Error as e:
-        code = getattr(e, "code", None)
-        if code in ("NoSuchKey", "NoSuchObject", "404"):
-            raise HTTPException(status_code=404, detail="Image not found")
-        raise HTTPException(status_code=500, detail=f"MinIO error: {e}")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"MinIO error: {e}")
+            media_type = getattr(stat, "content_type", None) or "application/octet-stream"
+            headers = {"Content-Disposition": f'inline; filename="{name}"'}
+            return StreamingResponse(minio_stream(), media_type=media_type, headers=headers)
+        except S3Error as e:
+            if _s3_error_code(e) in _MISSING_S3_CODES:
+                minio_missing = True
+            else:
+                # MinIO-side failure (denied, broken bucket, ...): S3 may
+                # still serve, but MinIO state is now unknown, not missing.
+                print(f"MinIO file read failed for {name!r}: {e}")
+                minio_unknown = True
+                minio_error = e
+        except Exception as e:
+            print(f"MinIO file read failed for {name!r}: {e}")
+            minio_unknown = True
+            minio_error = e
+
+    if s3_client is not None:
+        try:
+            obj = s3_client.get_object(Bucket=AWS_S3_BUCKET, Key=name)
+            body = obj["Body"]
+
+            def s3_stream():
+                try:
+                    for chunk in body.iter_chunks(chunk_size=32 * 1024):
+                        yield chunk
+                finally:
+                    try:
+                        body.close()
+                    except Exception:
+                        pass
+
+            media_type = obj.get("ContentType") or "application/octet-stream"
+            headers = {"Content-Disposition": f'inline; filename="{name}"'}
+            return StreamingResponse(s3_stream(), media_type=media_type, headers=headers)
+        except HTTPException:
+            raise
+        except Exception as e:
+            if _is_s3_not_found(e):
+                s3_missing = True
+            else:
+                print(f"S3 file read failed for {name!r}: {e}")
+                s3_unknown = True
+
+    s3_absent = s3_missing or (s3_client is None and not s3_configured)
+    if minio_missing and s3_absent:
+        raise HTTPException(status_code=404, detail="Image not found")
+    if minio_error is not None:
+        raise HTTPException(status_code=500, detail=f"MinIO error: {minio_error}")
+    if minio_unknown or s3_unknown:
+        raise HTTPException(status_code=503, detail="Storage not available")
+    raise HTTPException(status_code=404, detail="Image not found")
+
+
+_MISSING_S3_CODES = ("NoSuchKey", "NoSuchBucket", "NoSuchObject", "NotFound", "404")
+
+
+def _s3_error_code(e: Exception):
+    """Extract the S3 error code from minio/boto/botocore error shapes."""
+    code = getattr(e, "code", None)
+    if code is not None:
+        return code
+    response = getattr(e, "response", None) or {}
+    err = response.get("Error", {}) if isinstance(response, dict) else {}
+    return err.get("Code")
+
+
+def _is_s3_not_found(e: Exception) -> bool:
+    """Best-effort missing-object detection across boto/botocore error shapes."""
+    return _s3_error_code(e) in _MISSING_S3_CODES
 
 
 @app.post("/images/upload", response_model=dict)
@@ -733,6 +888,8 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
         "liked_by": [],
         "views": 0,
         "last_viewed_at": None,
+        "tier": "cold",
+        "score": 0.0,
     }
     app.state.db.images.insert_one(doc)
     return {"name": obj_name, "createdAt": created_dt.isoformat()}

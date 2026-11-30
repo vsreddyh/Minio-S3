@@ -1,8 +1,9 @@
 # MinIO-S3 — Cost-Optimized Image Ingestion Pipeline
 
-Uploads hit self-hosted MinIO for fast, bursty ingest; a nightly cron mirrors
-curated files to AWS S3 and purges MinIO. Reads go through short-lived presigned
-URLs cached in Redis. Metadata lives in MongoDB.
+Uploads hit self-hosted MinIO for fast, bursty ingest; a nightly worker scores
+engagement and copies hot images to AWS S3 (hot-copy store; cold tail stays
+MinIO-only). Reads go through short-lived presigned URLs cached in Redis.
+Metadata lives in MongoDB.
 
 ## Architecture
 
@@ -10,18 +11,26 @@ URLs cached in Redis. Metadata lives in MongoDB.
 React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
                                      ├──► MongoDB (image index)
                                      ├──► Redis (cached signed URLs, 55 min TTL)
-                                     └──► AWS S3 (nightly mirror, cold store)
+                                     └──► AWS S3 (hot-copy store, nightly tiering)
 ```
 
 - `POST /images/upload` stores bytes in MinIO (uuid-hex object names) + metadata
   in MongoDB (`backend/app/main.py`). The MinIO bucket is created automatically
   on the first upload.
-- `GET /images` resolves each image to a presigned URL: Redis → MinIO (1h URL)
-  → S3 fallback, then caches in Redis. There is no pagination: every document is
-  returned. `object_url` is `null` when an object exists in neither store, and
-  that does not fail the rest of the listing.
-- `GET /images/file/{name}` streams the object bytes from MinIO only (404 when
-  the object is missing).
+- `GET /images` resolves each image to a presigned URL: Redis → tier-aware
+  store (`hot` images S3 first, otherwise MinIO first, 1h URLs) → fallback
+  store, then caches in Redis. There is no pagination: every addressable
+  document is returned (docs with an unusable `name` are skipped loudly by
+  both the API and the worker; docs with a bad `createdAt` but a usable
+  `name` are skipped by the API yet still scored by the worker, which falls
+  back to `now`). `object_url` is `null` when the object can't be resolved
+  from the reachable stores right now — missing, or a store unreachable or
+  unconfigured — and that does not fail the rest of the listing. (A cached
+  URL from before an outage may still be served; nulls are never cached.)
+- `GET /images/file/{name}` streams the object bytes — MinIO first, S3
+  fallback. 404 when the object is provably in neither store; 500 when a
+  MinIO outage can't be compensated by S3; 503 when a needed store can't
+  be verified or no storage backend is available at all.
 - `POST /images/{name}/view` records a real display (202 for known images —
   404 for unknown names — and never 5xx): the
   gallery fires it once per image per page-load via IntersectionObserver
@@ -45,8 +54,19 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   `healthy`/`unavailable`, Mongo decides between `healthy` and `degraded`.
 - Nightly sync (`backend/cronjob.sh`, midnight cron in the backend image): the
   entrypoint persists the container environment to `/etc/minio-sync.env`,
-  the job recreates the `mc` aliases, runs `mc mirror --overwrite` MinIO → S3,
-  deletes mirrored objects, and invalidates `signedurl:<obj>` in Redis.
+  the job runs the popularity-tiering worker (`python3 -m app.tiering`),
+  which scores every image (`likes * TIER_W_LIKES + views * TIER_W_VIEWS`
+  with `TIER_HALFLIFE_DAYS` exponential decay from `last_viewed_at`) and
+  converges placement with hysteresis: score ≥ `TIER_PROMOTE` → `hot`
+  (copied to S3, served S3-first); score < `TIER_DEMOTE` → `cold` (S3 copy
+  deleted when a MinIO copy exists, MinIO only); in between keeps placement
+  (`s3` = S3 copy kept, served MinIO-first). A last surviving S3 copy is
+  never deleted: an S3-only object below promote stays `s3`. The worker never deletes from MinIO itself, so
+  nothing it places ends up with no copy anywhere (out-of-band deletes
+  are reported, not hidden); changed placements or tier preferences
+  invalidate `signedurl:<obj>` in Redis. `tier` + `score` are stored on each doc and visible in
+  `GET /images`, which resolves hot images S3-first and the rest
+  MinIO-first.
 
 ## Run (Docker Compose)
 
@@ -69,12 +89,14 @@ compose-internal `backend:8000` hostname.
 
 Services: `frontend`, `backend` (`vsreddyh/minios3backend`), `mongo:noble`,
 `redis:latest`, `minio/minio:latest` — see `docker-compose.yml`.
-The backend needs AWS credentials + MinIO/S3 bucket env (see `.env.example`).
+The backend needs MinIO/S3 bucket env (see `.env.example`) and optionally
+AWS credentials for hot promotion and S3 reads; without them everything
+stays MinIO-only.
 
 ## Run backend locally
 
 ```bash
-cd backend && python -m venv .venv && .venv/bin/activate
+cd backend && python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
 uvicorn app.main:app --port 8000   # needs MinIO + MongoDB + Redis running
 ```
@@ -82,7 +104,7 @@ uvicorn app.main:app --port 8000   # needs MinIO + MongoDB + Redis running
 ## Tests
 
 ```bash
-cd backend && .venv/bin/activate
+cd backend && source .venv/bin/activate
 pytest -q
 ```
 
@@ -95,5 +117,9 @@ The tests mock the backing services and do not require Docker.
   humans into one identity.
 - MongoDB, MinIO, S3, and Redis clients silently degrade to `None` when they are
   unreachable; the API still starts and `/health` shows which service is down.
-- The frontend shows a broken image if `object_url` is `null` (object not yet
-  mirrored or already purged).
+- The frontend shows a broken image if `object_url` is `null`. That means
+  the object can't be resolved from the reachable stores right now — check
+  `/health` first: during a store blip copies usually still exist. A `null`
+  that persists with all backends healthy means the object is in neither
+  store (only possible if deleted out-of-band, since the tiering worker
+  never purges MinIO).
