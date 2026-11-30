@@ -221,15 +221,18 @@ def run_once(db, minio_client, s3_client, redis_client, cfg: dict,
                 cfg[TIER_W_VIEWS],
                 cfg[TIER_HALFLIFE_DAYS],
             )
+            # A None client means the store couldn't be checked at all
+            # (unreachable at startup / creds missing): unknown, never
+            # absent. Any unknown skips placement below.
             has_minio = (
                 _check_minio(minio_client, minio_bucket, name)
                 if minio_client is not None
-                else False
+                else None
             )
             has_s3 = (
                 _check_s3(s3_client, s3_bucket, name)
                 if s3_client is not None
-                else False
+                else None
             )
             prev_tier = d.get("tier")
             if has_minio is None or has_s3 is None:
@@ -263,11 +266,8 @@ def run_once(db, minio_client, s3_client, redis_client, cfg: dict,
             )
             moved = False
             if tier == "hot" and not has_s3:
-                if s3_client is None:
-                    print(f"WARNING: {name!r} scores hot but S3 is unavailable")
-                    stats["errors"] += 1
-                    _store(db, name, score, None, prev_tier)
-                    continue
+                # s3_client is necessarily present here: a None client
+                # yields has_s3 None, which skips above.
                 _copy_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name)
                 stats["promoted"] += 1
                 moved = True

@@ -739,10 +739,9 @@ def get_image_file(name: str):
             headers = {"Content-Disposition": f'inline; filename="{name}"'}
             return StreamingResponse(minio_stream(), media_type=media_type, headers=headers)
         except S3Error as e:
-            code = getattr(e, "code", None)
-            if code not in ("NoSuchKey", "NoSuchObject", "404"):
-                # MinIO-side failure (denied, broken): S3 may still serve,
-                # so stash and try it like the generic-except path.
+            if _s3_error_code(e) not in _MISSING_S3_CODES:
+                # MinIO-side failure (denied, broken bucket, ...): S3 may
+                # still serve, so stash and try it like the generic path.
                 print(f"MinIO file read failed for {name!r}: {e}")
                 minio_error = e
             # else: missing in MinIO, try S3 below
@@ -782,14 +781,22 @@ def get_image_file(name: str):
     raise HTTPException(status_code=404, detail="Image not found")
 
 
-def _is_s3_not_found(e: Exception) -> bool:
-    """Best-effort NoSuchKey detection across boto3/botocore error shapes."""
+_MISSING_S3_CODES = ("NoSuchKey", "NoSuchBucket", "NoSuchObject", "NotFound", "404")
+
+
+def _s3_error_code(e: Exception):
+    """Extract the S3 error code from minio/boto/botocore error shapes."""
     code = getattr(e, "code", None)
-    if code in ("NoSuchKey", "NoSuchBucket", "NoSuchObject", "404"):
-        return True
+    if code is not None:
+        return code
     response = getattr(e, "response", None) or {}
     err = response.get("Error", {}) if isinstance(response, dict) else {}
-    return err.get("Code") in ("NoSuchKey", "NoSuchBucket", "NoSuchObject", "404")
+    return err.get("Code")
+
+
+def _is_s3_not_found(e: Exception) -> bool:
+    """Best-effort missing-object detection across boto/botocore error shapes."""
+    return _s3_error_code(e) in _MISSING_S3_CODES
 
 
 @app.post("/images/upload", response_model=dict)

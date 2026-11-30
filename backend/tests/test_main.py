@@ -1120,3 +1120,19 @@ def test_file_minio_denied_s3_missing_is_500(healthy_state):
     with pytest.raises(HTTPException) as exc:
         main.get_image_file("a.png")
     assert exc.value.status_code == 500
+
+
+class FakeMinioNoBucket(FakeMinio):
+    def stat_object(self, bucket, name):
+        raise S3Error("NoSuchBucket", "no bucket", "", "", "", None)
+
+
+def test_file_minio_no_bucket_falls_back_to_s3_or_404(healthy_state):
+    main.app.state.minio_client = FakeMinioNoBucket()
+    main.app.state.s3_client = FakeS3File({"a.png": b"s3-bytes"})
+    assert _collect(main.get_image_file("a.png")) == b"s3-bytes"
+
+    main.app.state.s3_client = FakeS3File({})
+    with pytest.raises(HTTPException) as exc:
+        main.get_image_file("a.png")
+    assert exc.value.status_code == 404

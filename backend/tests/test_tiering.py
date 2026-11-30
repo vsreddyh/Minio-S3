@@ -274,7 +274,7 @@ def test_high_score_s3_only_tiers_hot():
     assert stats["errors"] == 0
 
 
-def test_minio_down_low_score_s3_only():
+def test_minio_client_down_skips_placement():
     docs = [
         {
             "name": "warm.png",
@@ -291,12 +291,27 @@ def test_minio_down_low_score_s3_only():
     redis = FakeRedisStore()
     stats = tiering.run_once(db, None, s3, redis, cfg(), "mb", "sb")
 
-    # Below promote with a surviving copy: honest s3, no MinIO to copy to.
+    # Unreachable MinIO is unknown, not absent: keep tier, store score.
     assert db.images.docs[0]["score"] == 5.0
-    assert db.images.docs[0]["tier"] == "s3"
-    assert stats["s3_only"] == 1
+    assert db.images.docs[0]["tier"] == "cold"
+    assert stats["skipped"] == 1
+    assert stats["errors"] == stats["s3_only"] == 0
+    assert redis.deleted == []
+
+
+def test_full_outage_skips_everything():
+    docs = [
+        {"name": "a.png", "createdAt": datetime(2026, 1, 10), "tier": "hot"},
+        {"name": "b.png", "createdAt": datetime(2026, 1, 10), "tier": "cold"},
+    ]
+    db = FakeDB(docs)
+    stats = tiering.run_once(
+        db, None, None, FakeRedisStore(), cfg(), "mb", "sb"
+    )
+
+    assert stats["skipped"] == 2
     assert stats["errors"] == 0
-    assert "signedurl:warm.png" in redis.deleted
+    assert [d["tier"] for d in db.images.docs] == ["hot", "cold"]
 
 def test_hot_to_s3_flip_invalidates_cache():
     docs = [

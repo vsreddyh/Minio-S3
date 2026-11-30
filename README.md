@@ -90,7 +90,7 @@ The backend needs AWS credentials + MinIO/S3 bucket env (see `.env.example`).
 ## Run backend locally
 
 ```bash
-cd backend && python -m venv .venv && .venv/bin/activate
+cd backend && python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
 uvicorn app.main:app --port 8000   # needs MinIO + MongoDB + Redis running
 ```
@@ -98,7 +98,7 @@ uvicorn app.main:app --port 8000   # needs MinIO + MongoDB + Redis running
 ## Tests
 
 ```bash
-cd backend && .venv/bin/activate
+cd backend && source .venv/bin/activate
 pytest -q
 ```
 
