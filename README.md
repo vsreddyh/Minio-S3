@@ -16,7 +16,9 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
 
 - `POST /images/upload` stores bytes in MinIO (uuid-hex object names) + metadata
   in MongoDB (`backend/app/main.py`). The MinIO bucket is created automatically
-  on the first upload. Photographic uploads also yield a WebP variant
+  on the first upload. Byte-identical uploads are deduped by SHA-256
+  (`original_sha256`, sparse-unique indexed): re-uploading the same bytes
+  returns the canonical object instead of storing another copy. Photographic uploads also yield a WebP variant
   (`<stem>.webp`, `WEBP_QUALITY`, default 80) stored alongside the original
   when it is smaller; `variant` + `bytes_saved` are tracked per doc.
 - `GET /images` resolves each image to a presigned URL: Redis → tier-aware

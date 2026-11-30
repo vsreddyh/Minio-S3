@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from typing import List
 from datetime import datetime, timedelta
 import asyncio
+import hashlib
 import ipaddress
 import os
 import time
@@ -283,7 +284,34 @@ def startup_db_client():
     _ensure_views_fields()
     _ensure_tiering_fields()
     _ensure_variant_fields()
+    _ensure_upload_index(getattr(app.state, "db", None))
     auth.ensure_user_index(getattr(app.state, "db", None))
+
+
+_upload_index_ready = {"images": False}
+
+
+def _ensure_upload_index(db) -> bool:
+    """Unique sparse index on original_sha256 for upload dedup.
+
+    Sparse: legacy docs without the field don't collide with each other.
+    Best-effort with a loud warning; uploads stay open even if it can't
+    be created (frictionless ingestion wins over a tiny race window).
+    """
+    if db is None:
+        return False
+    if _upload_index_ready["images"]:
+        return True
+    try:
+        db.images.create_index("original_sha256", unique=True, sparse=True)
+    except Exception as e:
+        print(
+            f"WARNING: could not create images.original_sha256 index ({e}); "
+            "duplicate uploads may occasionally slip through until Mongo is reachable"
+        )
+        return False
+    _upload_index_ready["images"] = True
+    return True
 
 
 def _ensure_variant_fields() -> None:
@@ -1088,8 +1116,24 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
         ext = file.filename.split(".")[-1]
     obj_name = f"{uuid4().hex}.{ext}" if ext else uuid4().hex
 
-    # read bytes and upload to MinIO
+    # read bytes and check for a byte-identical upload first: duplicates
+    # return the canonical doc instead of storing another copy.
     body = await file.read()
+    digest = hashlib.sha256(body).hexdigest()
+    try:
+        existing = app.state.db.images.find_one({"original_sha256": digest})
+    except Exception as e:
+        print(f"image lookup failed: {e}")
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "Database not available"},
+        )
+    if existing is not None:
+        created = existing.get("createdAt")
+        return {
+            "name": existing["name"],
+            "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
+        }
     try:
         minio_client.put_object(
             MINIO_BUCKET,
@@ -1132,6 +1176,7 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
     doc = {
         "name": obj_name,
         "createdAt": created_dt,
+        "original_sha256": digest,
         "likes": 0,
         "liked_by": [],
         "views": 0,
@@ -1143,7 +1188,19 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
         "original_bytes": variant_info["original_bytes"],
         "bytes_saved": variant_info["bytes_saved"],
     }
-    app.state.db.images.insert_one(doc)
+    try:
+        app.state.db.images.insert_one(doc)
+    except DuplicateKeyError:
+        # Lost a same-bytes race with a concurrent upload: return the
+        # winner instead of storing a second copy.
+        existing = app.state.db.images.find_one({"original_sha256": digest})
+        if existing is not None:
+            created = existing.get("createdAt")
+            return {
+                "name": existing["name"],
+                "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
+            }
+        raise
     return {"name": obj_name, "createdAt": created_dt.isoformat()}
 
 

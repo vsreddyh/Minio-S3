@@ -2079,3 +2079,124 @@ def test_listing_drops_rotated_public_cached_url(healthy_state, monkeypatch):
 
     docs = main.list_images()
     assert docs[0]["object_url"] == "public-url:a.png"
+
+
+def _upload_bytes(data, filename="photo.jpg", ctype="image/jpeg"):
+    from fastapi import UploadFile
+
+    async def run():
+        return await main.upload_image(
+            UploadFile(
+                file=io.BytesIO(data),
+                filename=filename,
+                headers={"content-type": ctype},
+            )
+        )
+
+    return asyncio.run(run())
+
+
+def test_upload_duplicate_bytes_returns_existing(healthy_state):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((64, 48))
+    main.app.state.db = FakeDB([])
+    store = FakeMinioUpload()
+    main.app.state.minio_client = store
+
+    first = _upload_bytes(jpg)
+    second = _upload_bytes(jpg)
+    assert first["name"] == second["name"]
+    assert len(main.app.state.db.images.docs) == 1
+    assert len(store.buckets["newbucket"]) == 2  # original + its variant
+    doc = main.app.state.db.images.docs[0]
+    assert doc["original_sha256"] == hashlib.sha256(jpg).hexdigest()
+
+
+def test_upload_different_bytes_stores_both(healthy_state):
+    from test_variants import photo_jpeg
+
+    main.app.state.db = FakeDB([])
+    store = FakeMinioUpload()
+    main.app.state.minio_client = store
+
+    first = _upload_bytes(photo_jpeg((32, 32)), filename="a.jpg")
+    second = _upload_bytes(photo_jpeg((48, 48)), filename="b.jpg")
+    assert first["name"] != second["name"]
+    assert len(main.app.state.db.images.docs) == 2
+
+
+def test_upload_race_returns_winner(healthy_state):
+    import hashlib
+
+    from pymongo.errors import DuplicateKeyError
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((32, 32))
+    digest = hashlib.sha256(jpg).hexdigest()
+    winner = {
+        "name": "winner.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+    }
+
+    class RaceCollection(FakeCollection):
+        def insert_one(self, doc):
+            raise DuplicateKeyError("E11000 duplicate key")
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = RaceCollection([dict(winner)])
+    main.app.state.minio_client = FakeMinioUpload()
+
+    out = _upload_bytes(jpg)
+    assert out["name"] == "winner.jpg"
+    assert out["createdAt"] == "2026-01-01T00:00:00"
+
+
+def test_upload_lookup_failure_is_503(healthy_state):
+    from test_variants import photo_jpeg
+
+    class BoomFind(FakeCollection):
+        def find_one(self, *args, **kwargs):
+            raise RuntimeError("mongo timeout")
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = BoomFind([])
+    main.app.state.minio_client = FakeMinioUpload()
+
+    async def run():
+        from fastapi import UploadFile
+
+        return await main.upload_image(
+            UploadFile(
+                file=io.BytesIO(photo_jpeg((16, 16))),
+                filename="a.jpg",
+                headers={"content-type": "image/jpeg"},
+            )
+        )
+
+    import asyncio as _asyncio
+
+    resp = _asyncio.run(run())
+    assert resp.status_code == 503
+
+
+def test_ensure_upload_index_is_sparse_unique(healthy_state):
+    seen = {}
+
+    class IndexCollection(FakeCollection):
+        def create_index(self, *args, **kwargs):
+            seen["args"] = args
+            seen["kwargs"] = kwargs
+            return "original_sha256_1"
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = IndexCollection([])
+
+    assert main._ensure_upload_index(main.app.state.db) is True
+    assert seen["args"] == ("original_sha256",)
+    assert seen["kwargs"].get("unique") is True
+    assert seen["kwargs"].get("sparse") is True

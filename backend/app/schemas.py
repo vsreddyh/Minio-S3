@@ -26,6 +26,8 @@ class TokenOut(BaseModel):
 class Image(BaseModel):
     name: str
     createdAt: datetime
+    # SHA-256 of the original bytes; dedupes byte-identical uploads.
+    original_sha256: Optional[str] = None
     likes: int = 0
     views: int = 0
     last_viewed_at: Optional[datetime] = None
@@ -48,6 +50,8 @@ class ImageOut(BaseModel):
     variant_url: Optional[str] = None
     name: str
     createdAt: datetime
+    # SHA-256 of the original bytes; dedupes byte-identical uploads.
+    original_sha256: Optional[str] = None
     likes: int = 0
     views: int = 0
     last_viewed_at: Optional[datetime] = None
