@@ -1517,9 +1517,10 @@ def test_file_variant_missing_original_timeout_is_500(healthy_state):
     assert exc.value.status_code == 500
 
 
-def test_file_variant_error_original_missing_is_500(healthy_state):
-    # Mirror image: original provably missing, but the variant probe
-    # errored — error evidence outranks the missing original.
+def test_file_variant_error_original_missing_is_404(healthy_state):
+    # The variant probe errored, but verdicts derive from the original
+    # only: provably missing original + unconfigured S3 is a 404, the same
+    # verdict a non-WebP client gets.
     main.app.state.db = FakeDB([_doc_with_variant()])
     main.app.state.minio_client = FakeMinioSelective(
         missing=("a.png",), errored=("a.webp",)
@@ -1528,7 +1529,7 @@ def test_file_variant_error_original_missing_is_500(healthy_state):
 
     with pytest.raises(HTTPException) as exc:
         main.get_image_file("a.png", _webp_req())
-    assert exc.value.status_code == 500
+    assert exc.value.status_code == 404
 
 
 def test_file_variant_unknown_no_error_is_503(healthy_state):
