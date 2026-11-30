@@ -86,6 +86,10 @@ class FakeCollection:
         self.docs.append(dict(doc))
         return SimpleNamespace(inserted_id=None)
 
+    def create_index(self, *args, **kwargs):
+        self._index_created = True
+        return "username_1"
+
 
 class FakeDB:
     def __init__(self, docs=None):
@@ -1763,3 +1767,44 @@ def test_jwt_secret_short_warns_but_used(monkeypatch, capsys):
 
     assert main.auth.get_jwt_secret() == "short"
     assert "short" in capsys.readouterr().out.lower()
+
+
+def test_reserved_usernames_rejected(healthy_state):
+    main.app.state.db = FakeDB([])
+    for name in ("anon", "Anonymous", "ANONYMOUS"):
+        with pytest.raises(HTTPException) as exc:
+            main.register_user(
+                main.RegisterIn(username=name, password="password123")
+            )
+        assert exc.value.status_code == 400
+    # Near-miss is fine.
+    out = main.register_user(
+        main.RegisterIn(username="anonx", password="password123")
+    )
+    assert out.username == "anonx"
+
+
+def test_index_retry_on_register(healthy_state, capsys):
+    class NoIndexCollection(FakeCollection):
+        def create_index(self, *args, **kwargs):
+            raise RuntimeError("mongo down")
+
+    main.auth._index_ready["users"] = False
+    main.app.state.db = FakeDB([])
+    main.app.state.db.users = NoIndexCollection([])
+
+    out = main.register_user(
+        main.RegisterIn(username="quinn", password="password123")
+    )
+    assert out.username == "quinn"
+    assert "unique index" in capsys.readouterr().out
+
+    # Once Mongo can create it, the flag sticks and later registers skip it.
+    main.auth._index_ready["users"] = False
+    main.app.state.db = FakeDB([])
+    out = main.register_user(
+        main.RegisterIn(username="ruth", password="password123")
+    )
+    assert out.username == "ruth"
+    assert main.auth._index_ready["users"] is True
+    assert main.app.state.db.users._index_created is True

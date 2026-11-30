@@ -1189,6 +1189,12 @@ def register_user(body: RegisterIn):
     """Create an account and return a bearer token (auto sign-in)."""
     if app.state.db is None:
         raise HTTPException(status_code=503, detail="Database not available")
+    if auth.is_reserved_username(body.username):
+        raise HTTPException(
+            status_code=400, detail="Username is reserved, pick another one"
+        )
+    # Retry the unique index lazily: Mongo may have been down at boot.
+    auth.ensure_user_index(app.state.db)
     try:
         existing = app.state.db.users.find_one({"username": body.username})
     except Exception as e:

@@ -117,11 +117,38 @@ def require_user(request: Request | None) -> str:
     return username
 
 
-def ensure_user_index(db) -> None:
-    """Unique usernames. Best-effort so a half-reachable Mongo never breaks boot."""
+# Usernames that collide with pre-auth identity namespaces and must never
+# become accounts (case-insensitive): the frontend `:anon` liked bucket
+# and the legacy `"anonymous"` voter id, which a matching username would
+# inherit (spurious liked state plus someone else's decrementable votes).
+RESERVED_USERNAMES = frozenset({"anon", "anonymous"})
+
+
+def is_reserved_username(username: str) -> bool:
+    return isinstance(username, str) and username.lower() in RESERVED_USERNAMES
+
+
+_index_ready = {"users": False}
+
+
+def ensure_user_index(db) -> bool:
+    """Create the unique username index, retrying lazily on every register.
+
+    Returns True once the index is known to exist. A False return is
+    logged loudly (not swallowed): without the constraint, concurrent
+    same-username inserts could both succeed until Mongo is reachable.
+    """
     if db is None:
-        return
+        return False
+    if _index_ready["users"]:
+        return True
     try:
         db.users.create_index("username", unique=True)
-    except Exception:
-        pass
+    except Exception as e:
+        print(
+            f"WARNING: could not ensure users unique index ({e}); "
+            "duplicate usernames possible until Mongo is reachable"
+        )
+        return False
+    _index_ready["users"] = True
+    return True
