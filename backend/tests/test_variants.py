@@ -103,3 +103,26 @@ def test_animated_gif_has_no_variant():
         buf, format="GIF", save_all=True, append_images=frames[1:], loop=0
     )
     assert variants.make_webp_variant(buf.getvalue()) is None
+
+
+def test_multiframe_tiff_has_no_variant():
+    from PIL import Image
+
+    frames = [Image.new("RGB", (32, 32), color) for color in ((1, 2, 3), (4, 5, 6))]
+    buf = io.BytesIO()
+    frames[0].save(buf, format="TIFF", save_all=True, append_images=frames[1:])
+    assert variants.make_webp_variant(buf.getvalue()) is None
+
+
+def test_exif_orientation_baked_in():
+    from PIL import Image
+
+    img = Image.new("RGB", (60, 40), (10, 20, 30))
+    exif = img.getexif()
+    exif[274] = 6  # rotate 270 CW to display
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", exif=exif)
+    webp = variants.make_webp_variant(buf.getvalue())
+    assert webp is not None
+    with Image.open(io.BytesIO(webp)) as out:
+        assert out.size == (40, 60)

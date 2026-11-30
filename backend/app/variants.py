@@ -57,10 +57,14 @@ def make_webp_variant(data: bytes, quality: int | None = None) -> bytes | None:
         with Image.open(io.BytesIO(data)) as img:
             if img.format == "WEBP":
                 return None  # already optimal; nothing to gain
-            if getattr(img, "is_animated", False):
-                # A single-frame WebP would silently drop the animation:
-                # different content, not a quality trade-off.
+            if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
+                # A single-frame WebP would silently drop the animation
+                # (GIF, multi-frame TIFF/ICO): different content, not a
+                # quality trade-off.
                 return None
+            from PIL import ImageOps
+
+            img = ImageOps.exif_transpose(img)
             img.load()
             if img.mode in ("RGBA", "LA", "PA"):
                 pass  # WebP handles alpha natively
