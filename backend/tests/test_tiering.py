@@ -26,12 +26,20 @@ def frozen_now(monkeypatch):
 
 
 class FakeMinioObj:
-    def __init__(self, data):
+    """Mirrors prod: a bare HTTP-ish body with getheader(), and NO
+    .content_type attribute (only stat_object carries the type)."""
+
+    def __init__(self, data, content_type="image/png"):
         self._data = data
-        self.content_type = "image/png"
+        self._content_type = content_type
 
     def read(self):
         return self._data
+
+    def getheader(self, name):
+        if name.lower() == "content-type":
+            return self._content_type
+        return None
 
     def close(self):
         pass
@@ -43,27 +51,39 @@ class FakeMinioObj:
 class FakeMinioStore:
     def __init__(self):
         self.buckets = {}
+        self.content_types = {}
 
     def _b(self, bucket):
         return self.buckets.setdefault(bucket, {})
 
-    def put_bytes(self, bucket, name, data=b"img"):
+    def put_bytes(self, bucket, name, data=b"img", content_type=None):
         self._b(bucket)[name] = data
+        self.content_types[(bucket, name)] = (
+            content_type
+            if content_type is not None
+            else ("image/webp" if name.endswith(".webp") else "image/png")
+        )
 
     def stat_object(self, bucket, name):
         if name not in self._b(bucket):
             raise S3Error("NoSuchKey", "missing", "", "", "", None)
-        return SimpleNamespace(content_type="image/png")
+        return SimpleNamespace(
+            content_type=self.content_types.get((bucket, name), "image/png")
+        )
 
     def get_object(self, bucket, name):
         if name not in self._b(bucket):
             raise S3Error("NoSuchKey", "missing", "", "", "", None)
-        return FakeMinioObj(self._b(bucket)[name])
+        return FakeMinioObj(
+            self._b(bucket)[name],
+            self.content_types.get((bucket, name), "image/png"),
+        )
 
 
 class FakeS3Store:
     def __init__(self):
         self.buckets = {}
+        self.content_types = {}
 
     def put_bytes(self, bucket, name, data=b"img"):
         self.buckets.setdefault(bucket, {})[name] = data
@@ -75,6 +95,7 @@ class FakeS3Store:
 
     def put_object(self, Bucket, Key, Body, ContentType=None):
         self.buckets.setdefault(Bucket, {})[Key] = Body
+        self.content_types[(Bucket, Key)] = ContentType
         return {}
 
     def delete_object(self, Bucket, Key):
@@ -444,6 +465,8 @@ def test_promote_copies_variant_too():
 
     assert s3.buckets["sb"]["hot.png"] == b"img"
     assert s3.buckets["sb"]["hot.webp"] == b"img"
+    assert s3.content_types[("sb", "hot.png")] == "image/png"
+    assert s3.content_types[("sb", "hot.webp")] == "image/webp"
     assert db.images.docs[0]["tier"] == "hot"
     assert stats["promoted"] == 1
     assert "signedurl:hot.png" in redis.deleted

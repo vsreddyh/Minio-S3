@@ -169,6 +169,15 @@ def _doc_variant(doc: dict) -> str | None:
 
 
 def _copy_one_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name: str) -> None:
+    # Content-Type comes from stat_object: real get_object returns a raw
+    # HTTP response with no .content_type attribute (only getheader), so
+    # reading the type off the object would silently drop it and S3 would
+    # serve binary/octet-stream.
+    try:
+        stat = minio_client.stat_object(minio_bucket, name)
+        content_type = getattr(stat, "content_type", None)
+    except Exception:
+        content_type = None
     obj = minio_client.get_object(minio_bucket, name)
     try:
         data = obj.read()
@@ -178,9 +187,13 @@ def _copy_one_to_s3(minio_client, minio_bucket, s3_client, s3_bucket, name: str)
             obj.release_conn()
         except Exception:
             pass
-    content_type = getattr(obj, "content_type", None) or getattr(
-        obj, "content-type", None
-    )
+    if not content_type:
+        getheader = getattr(obj, "getheader", None)
+        if callable(getheader):
+            try:
+                content_type = getheader("Content-Type")
+            except Exception:
+                content_type = None
     kwargs = {"Bucket": s3_bucket, "Key": name, "Body": data}
     if content_type:
         kwargs["ContentType"] = content_type
