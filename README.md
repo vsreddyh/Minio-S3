@@ -21,10 +21,13 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   returns the canonical object instead of storing another copy. Upgrading
   an existing DB: backfill hashes and converge any legacy duplicates with
   `docker compose exec backend python3 -m app.sha256_backfill` (merges
-  engagement, deletes verified-unreferenced copies including S3 ones when
+  engagement — earliest-created doc keeps the hash with summed views,
+  canonical voters, most-recent view time and carried-forward score/tier;
+  deletes verified-unreferenced copies including S3 ones when
   credentials are present; `--prune-missing` additionally drops hashless
   docs whose objects are proven gone from every reachable store — S3-only
-  survivors are kept, never pruned). Photographic uploads also yield a WebP variant
+  originals are kept, never pruned, and surviving S3 variants are deleted
+  verified before pruning so no orphan is left). Photographic uploads also yield a WebP variant
   (`<stem>.webp`, `WEBP_QUALITY`, default 80) stored alongside the original
   when it is smaller; `variant` + `bytes_saved` are tracked per doc.
 - `GET /images` resolves each image to a presigned URL: Redis → tier-aware

@@ -9,15 +9,20 @@ MinIO, and stores its SHA-256. Objects gone from MinIO cannot be hashed:
 by default they are left unhashed (and reported), since a later
 re-upload cannot match them to anything. Pass ``--prune-missing`` to
 delete those dead docs instead — but only after verifying no copy
-survives anywhere (MinIO *and* S3 are both checked; S3-only survivors
-are always kept).
+survives anywhere reachable: the original is checked in MinIO *and* S3
+(S3-only originals are always kept), the claimed variant is checked in
+both stores too and any surviving S3 variant is deleted verified before
+the doc is pruned, so no "<stem>.webp" orphan is left behind.
 
-Identical bytes under two docs are converged, not duplicated: the first
-doc keeps the hash and absorbs the other's engagement (canonical voter
-set, summed views); the duplicate doc is deleted along with its
-unreferenced MinIO objects (and S3 copies when reachable). Safe to
-re-run; already hashed docs are checked for duplicates too. Prints a
-summary and exits nonzero on errors.
+Identical bytes under two docs are converged, not duplicated: the
+earliest-created doc keeps the hash and absorbs the other's engagement
+(canonical voter set, summed views, most-recent last_viewed_at,
+earliest createdAt, higher score/tier carried forward); the duplicate
+doc is deleted along with its unreferenced MinIO objects (and S3 copies
+when reachable). Keeper choice is by earliest createdAt (not find()
+order), so repeated runs converge identically. Safe to re-run; already
+hashed docs are checked for duplicates too. Prints a summary and exits
+nonzero on errors.
 """
 
 import hashlib
@@ -70,6 +75,29 @@ def _minio_missing(err) -> bool:
 def _doc_variant(doc):
     variant = (doc or {}).get("variant")
     return variant if isinstance(variant, str) and variant else None
+
+
+def _parse_dt(value):
+    """Parse createdAt/last_viewed_at (datetime or ISO string); None if junk."""
+    from datetime import datetime as _dt
+
+    if isinstance(value, _dt):
+        return value
+    if isinstance(value, str):
+        try:
+            return _dt.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _clean_score(value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    try:
+        return max(float(value), 0.0)
+    except (ValueError, OverflowError):
+        return 0.0
 
 
 def _tier_suggests_s3(doc):
@@ -176,10 +204,49 @@ def _merge_into_keeper(db, keeper_name, dup, minio_client, minio_bucket,
 
     voters = _voter_ids(_as_list(keeper.get("liked_by")) + _as_list(dup.get("liked_by")))
     views = _display_views({"views": keeper.get("views")}) + _display_views({"views": dup.get("views")})
+    # Deterministic recency/placement: earliest createdAt wins (true first
+    # upload keeps gallery order), most recent last_viewed_at wins so the
+    # next tiering run scores decay correctly. Score/tier ride with the
+    # higher score so a hot duplicate does not demote in the window before
+    # the worker recomputes. Variant stays with the keeper (earliest doc):
+    # adopting the loser's "<stem>.webp" would reference bytes just deleted
+    # above, so a variant-less keeper stays variant-less (regenerable).
+    keeper_dt = _parse_dt(keeper.get("createdAt"))
+    dup_dt = _parse_dt(dup.get("createdAt"))
+    if keeper_dt is not None and dup_dt is not None:
+        created = keeper.get("createdAt") if keeper_dt <= dup_dt else dup.get("createdAt")
+    else:
+        created = keeper.get("createdAt") if keeper_dt is not None else (
+            dup.get("createdAt") if dup_dt is not None else keeper.get("createdAt")
+        )
+    keeper_viewed = _parse_dt(keeper.get("last_viewed_at"))
+    dup_viewed = _parse_dt(dup.get("last_viewed_at"))
+    if keeper_viewed is not None and dup_viewed is not None:
+        viewed = keeper.get("last_viewed_at") if keeper_viewed >= dup_viewed else dup.get("last_viewed_at")
+    else:
+        viewed = keeper.get("last_viewed_at") if keeper_viewed is not None else (
+            dup.get("last_viewed_at") if dup_viewed is not None else keeper.get("last_viewed_at")
+        )
+    keeper_score = _clean_score(keeper.get("score"))
+    dup_score = _clean_score(dup.get("score"))
+    if dup_score > keeper_score:
+        score = dup_score
+        tier = dup.get("tier") if dup.get("tier") in ("hot", "s3", "cold") else "cold"
+    else:
+        score = keeper_score
+        tier = keeper.get("tier") if keeper.get("tier") in ("hot", "s3", "cold") else "cold"
     try:
         db.images.update_one(
             {"name": keeper_name},
-            {"$set": {"liked_by": voters, "likes": len(voters), "views": max(views, 0)}},
+            {"$set": {
+                "liked_by": voters,
+                "likes": len(voters),
+                "views": max(views, 0),
+                "createdAt": created,
+                "last_viewed_at": viewed,
+                "score": score,
+                "tier": tier,
+            }},
         )
     except Exception as e:
         print(f"ERROR: could not merge engagement into {keeper_name!r}: {e}")
@@ -221,6 +288,18 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
         print(f"ERROR: cannot list images: {e}")
         stats["errors"] += 1
         return stats
+    # Deterministic keeper: earliest createdAt wins regardless of find()
+    # order, so repeated runs and replica orderings converge identically.
+    # Unparseable/missing dates sort last; name breaks ties.
+    def _sort_key(d):
+        dt = _parse_dt((d or {}).get("createdAt"))
+        name = (d or {}).get("name")
+        return (dt is None, dt, name if isinstance(name, str) else "")
+
+    try:
+        docs = sorted(docs, key=_sort_key)
+    except Exception:
+        pass
     seen = {}
     for d in docs:
         name = d.get("name")
@@ -255,29 +334,40 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
                 print(f"WARNING: cannot verify object for {name!r}: {e}; keeping doc")
                 stats["missing_objects"] += 1
                 continue
-            # Object provably absent from MinIO. Only prune when S3 cannot
-            # hold a copy either (checked below).
+            # Object provably absent from MinIO. Only prune when no copy
+            # survives anywhere reachable: S3 original present means the doc
+            # is still servable (S3-only survivor, kept); S3 variant present
+            # means deleting the doc would orphan "<stem>.webp" forever, so
+            # the variant is deleted verified first and only then is the doc
+            # pruned. Unknown S3 states always keep the doc.
+            variant = _doc_variant(d)
+            variant_key = variant if variant and variant != name else None
             if s3_client is not None and s3_bucket:
-                s3_state = _check_s3(s3_client, s3_bucket, name)
+                s3_orig = _check_s3(s3_client, s3_bucket, name)
+                s3_var = _check_s3(s3_client, s3_bucket, variant_key) if variant_key else False
             elif _s3_configured() or _tier_suggests_s3(d):
                 # Creds exist but the client is down, or the tier hints at
                 # copies from an earlier credentialed period: unknown.
-                s3_state = None
+                s3_orig = None
+                s3_var = None
             else:
                 # No creds and a cold/unset tier: no S3 copy could exist.
-                s3_state = False
-            if s3_state is True:
+                s3_orig = False
+                s3_var = False
+            if s3_orig is True:
                 print(f"INFO: {name!r} is S3-only; keeping doc (leaving hash unset)")
                 stats["s3_only"] += 1
                 continue
-            if s3_state is None:
+            if s3_orig is None or s3_var is None:
                 print(f"WARNING: cannot verify S3 state for {name!r}; keeping doc")
                 stats["missing_objects"] += 1
                 continue
-            variant = _doc_variant(d)
-            if variant:
-                if not _minio_delete_verified(minio_client, minio_bucket, variant, stats, f"prune of {name!r}"):
+            if variant_key:
+                if not _minio_delete_verified(minio_client, minio_bucket, variant_key, stats, f"prune of {name!r}"):
                     continue
+                if s3_client is not None and s3_bucket:
+                    if not _s3_delete_verified(s3_client, s3_bucket, variant_key, stats, f"prune of {name!r}"):
+                        continue
             if not prune_missing:
                 print(f"WARNING: object missing for {name!r}; leaving unhashed")
                 print("  (re-run with --prune-missing to delete such dead docs)")

@@ -955,3 +955,132 @@ def test_backfill_merge_uses_canonical_voters():
     assert keeper["liked_by"] == ["alice", "bob"]
     assert keeper["likes"] == 2
     assert keeper["views"] == 4
+
+
+def test_backfill_prune_cleans_s3_variant_too():
+    from app import sha256_backfill
+
+    docs = [
+        {
+            "name": "gone.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "variant": "gone.webp",
+        }
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "gone.webp", b"stale-variant")
+    s3 = FakeS3Store()
+    s3.put_bytes("sb", "gone.webp", b"stale-variant-s3")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb", prune_missing=True)
+
+    assert stats["pruned"] == 1
+    assert stats["errors"] == 0
+    assert db.images.docs == []
+    assert "gone.webp" not in minio.buckets.get("mb", {})
+    assert "gone.webp" not in s3.buckets.get("sb", {})
+
+
+def test_backfill_prune_keeps_doc_on_unknown_s3_variant():
+    from app import sha256_backfill
+
+    class FlakyVariantS3(FakeS3Store):
+        def head_object(self, Bucket, Key):
+            if Key == "gone.webp":
+                raise RuntimeError("timeout")
+            raise FakeS3Error("NoSuchKey")
+
+    docs = [
+        {
+            "name": "gone.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "variant": "gone.webp",
+        }
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "gone.webp", b"stale-variant")
+
+    stats = sha256_backfill.backfill_missing_hashes(
+        db, minio, "mb", FlakyVariantS3(), "sb", prune_missing=True
+    )
+
+    assert stats["pruned"] == 0
+    assert stats["missing_objects"] == 1
+    assert len(db.images.docs) == 1
+
+
+def test_backfill_merge_keeps_earliest_created_regardless_of_order():
+    from app import sha256_backfill
+
+    docs = [
+        {
+            "name": "later.png",
+            "createdAt": "2026-01-05T00:00:00",
+            "likes": 1,
+            "liked_by": ["z"],
+            "views": 1,
+        },
+        {
+            "name": "earlier.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "likes": 2,
+            "liked_by": ["a", "b"],
+            "views": 3,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "later.png", b"same-bytes")
+    minio.put_bytes("mb", "earlier.png", b"same-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb")
+
+    assert stats["merged"] == 1
+    assert [d["name"] for d in db.images.docs] == ["earlier.png"]
+    keeper = db.images.docs[0]
+    assert keeper["likes"] == 3
+    assert keeper["views"] == 4
+
+
+def test_backfill_merge_folds_recency_and_placement():
+    from app import sha256_backfill
+
+    docs = [
+        {
+            "name": "old.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "last_viewed_at": "2026-01-02T00:00:00",
+            "score": 5.0,
+            "tier": "cold",
+            "likes": 1,
+            "liked_by": ["a"],
+            "views": 1,
+        },
+        {
+            "name": "new.png",
+            "createdAt": "2026-01-09T00:00:00",
+            "last_viewed_at": "2026-01-10T00:00:00",
+            "score": 42.0,
+            "tier": "hot",
+            "likes": 1,
+            "liked_by": ["b"],
+            "views": 2,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "old.png", b"same-bytes")
+    minio.put_bytes("mb", "new.png", b"same-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", FakeS3Store(), "sb")
+
+    assert stats["merged"] == 1
+    assert [d["name"] for d in db.images.docs] == ["old.png"]
+    keeper = db.images.docs[0]
+    assert keeper["createdAt"] == "2026-01-01T00:00:00"
+    assert keeper["last_viewed_at"] == "2026-01-10T00:00:00"
+    assert keeper["score"] == 42.0
+    assert keeper["tier"] == "hot"
+    assert keeper["views"] == 3
