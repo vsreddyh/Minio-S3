@@ -52,7 +52,7 @@ def _public_endpoint() -> str:
     Operators copy-paste full URLs despite the docs; strip a scheme
     instead of letting Minio() fail into the broken service endpoint.
     """
-    raw = os.getenv("MINIO_PUBLIC_ENDPOINT", MINIO_PUBLIC_ENDPOINT) or ""
+    raw = os.getenv("MINIO_PUBLIC_ENDPOINT", "localhost:9000") or ""
     raw = raw.strip()
     if "://" in raw:
         print(
@@ -64,11 +64,12 @@ def _public_endpoint() -> str:
 
 
 def _is_stale_cached_url(url: str) -> bool:
-    """True only for MinIO URLs signed for the outdated service host.
+    """True for MinIO URLs signed for an outdated host.
 
-    S3 presigned URLs (amazonaws hosts) are never judged here: this check
-    exists solely to retire cached URLs from before browser-reachable
-    signing (compose-internal minio:9000), not to revalidate S3.
+    Retires any MinIO-host URL whose host differs from the current public
+    endpoint (service host from before browser-reachable signing, or a
+    previous public host after the operator rotates it). S3 presigned
+    URLs (amazonaws hosts) are never judged here.
     """
     from urllib.parse import urlparse
 
@@ -76,14 +77,19 @@ def _is_stale_cached_url(url: str) -> bool:
         host = (urlparse(url).hostname or "").lower()
     except Exception:
         return False
-    if not host:
+    if not host or _is_s3_host(host):
         return False
     try:
-        service_host = (urlparse("//" + MINIO_ENDPOINT).hostname or "").lower()
         public_host = (urlparse("//" + _public_endpoint()).hostname or "").lower()
     except Exception:
         return False
-    return bool(service_host) and host == service_host and service_host != public_host
+    return bool(public_host) and host != public_host
+
+
+def _is_s3_host(host: str) -> bool:
+    return host == "s3.amazonaws.com" or host.endswith(
+        (".amazonaws.com", ".amazonaws.com.cn")
+    )
 
 # AWS S3 Configuration (fallback)
 AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")

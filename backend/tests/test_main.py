@@ -2023,3 +2023,26 @@ def test_list_images_keeps_cached_s3_url(healthy_state, monkeypatch):
     docs = main.list_images()
     assert docs[0]["object_url"] == cached
     assert s3.calls == 0
+
+
+def test_stale_check_retires_rotated_public_host(monkeypatch):
+    monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "tunnel.example.com:9000")
+    monkeypatch.setattr(main, "MINIO_ENDPOINT", "minio:9000")
+    # Cached URL from the previous public host: dropped and re-signed.
+    assert main._is_stale_cached_url("http://localhost:9000/b/o?x=1") is True
+    assert main._is_stale_cached_url("https://tunnel.example.com:9000/b/o?x=1") is False
+
+
+def test_listing_drops_rotated_public_cached_url(healthy_state, monkeypatch):
+    monkeypatch.setenv("MINIO_PUBLIC_ENDPOINT", "tunnel.example.com:9000")
+    monkeypatch.setattr(main, "MINIO_ENDPOINT", "minio:9000")
+    main.app.state.db = FakeDB([_doc_minimal()])
+    main.app.state.minio_client = FakeMinio()
+    main.app.state.minio_presign_client = FakePresignClient()
+    main.app.state.s3_client = None
+    main.app.state.redis = FakeRedisCache(
+        {"signedurl:a.png": "http://localhost:9000/newbucket/a.png?x=1"}
+    )
+
+    docs = main.list_images()
+    assert docs[0]["object_url"] == "public-url:a.png"

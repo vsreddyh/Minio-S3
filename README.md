@@ -97,8 +97,10 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   are reported, not hidden); changed placements or tier preferences
   invalidate `signedurl:<obj>` in Redis. `tier` + `score` are stored on each doc and visible in
   `GET /images`, which resolves hot images S3-first and the rest
-  MinIO-first. Without AWS credentials the worker still scores every
-  image but never moves placement (nothing to copy to or delete from).
+  MinIO-first. Score decay still demotes tiers in metadata without AWS
+  credentials (hot scores keep their tier since there is nothing to copy
+  to); actual S3 copies are never deleted until credentials return, at
+  which point the next run converges and cleans up.
 
 ## Run (Docker Compose)
 
