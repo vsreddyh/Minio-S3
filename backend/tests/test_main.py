@@ -876,3 +876,28 @@ def test_list_images_skips_unusable_docs(healthy_state):
 
     docs = main.list_images()
     assert [d["name"] for d in docs] == ["good.png"]
+
+
+def test_view_counts_on_fresh_boot_without_redis(healthy_state, monkeypatch):
+    # monotonic() starts near 0 after a (re)start: the first view must
+    # count even when uptime is below the cooldown window.
+    monkeypatch.setattr(main.time, "monotonic", lambda: 5.0)
+    main.app.state.redis = None
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    assert main.record_view("a.png", _req("1.1.1.1")).views == 1
+
+
+def test_list_images_503_when_mongo_raises(healthy_state):
+    class BoomImages(FakeCollection):
+        def find(self, *args, **kwargs):
+            raise RuntimeError("mongo timeout")
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = BoomImages([])
+
+    with pytest.raises(HTTPException) as exc:
+        main.list_images()
+    assert exc.value.status_code == 503

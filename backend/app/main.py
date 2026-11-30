@@ -345,8 +345,10 @@ def _check_view_cooldown(name: str, caller: str) -> bool:
         for other in list(_view_cooldown):
             if _view_cooldown[other] <= cutoff:
                 del _view_cooldown[other]
-    last = _view_cooldown.get((name, caller), 0.0)
-    if now - last >= VIEW_COOLDOWN_S:
+    # Missing entry must count: a 0.0 default would suppress every first
+    # view until uptime exceeds the window (monotonic() starts near 0).
+    last = _view_cooldown.get((name, caller))
+    if last is None or now - last >= VIEW_COOLDOWN_S:
         _view_cooldown[(name, caller)] = now
         return True
     return False
@@ -527,7 +529,13 @@ def list_images():
     if app.state.db is None:
         raise HTTPException(status_code=503, detail="Database not available")
 
-    docs = list(app.state.db.images.find({}, {"_id": 0}))
+    try:
+        docs = list(app.state.db.images.find({}, {"_id": 0}))
+    except Exception as e:
+        # Half-reachable Mongo (configured but timing out): 503 like a
+        # missing DB, never a 500 — the frontend keys off 503.
+        print(f"image listing read failed: {e}")
+        raise HTTPException(status_code=503, detail="Database not available")
 
     def cache_key(name: str) -> str:
         return f"signedurl:{name}"
@@ -732,10 +740,10 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
 
 @app.post("/images/{name}/view", response_model=ViewResponse, status_code=202)
 def record_view(name: str, request: Request):
-    """Fire-and-forget view beacon. Always 202, never 5xx, by design:
-    counting is best-effort and must never break the gallery client.
-    404 only when the image doc itself is unknown. Repeat views from the
-    same caller inside VIEW_COOLDOWN_S return the current count
+    """Fire-and-forget view beacon for known images: always 202, never 5xx.
+    Counting is best-effort and must never break the gallery client;
+    unknown image names are a client bug and return 404. Repeat views
+    from the same caller inside VIEW_COOLDOWN_S return the current count
     unincremented.
     """
     db = getattr(app.state, "db", None)
