@@ -2261,16 +2261,25 @@ def test_ensure_upload_index_is_sparse_unique(healthy_state):
     seen = {}
 
     class IndexCollection(FakeCollection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.calls = 0
+
         def create_index(self, *args, **kwargs):
+            self.calls += 1
             seen["args"] = args
             seen["kwargs"] = kwargs
             return "original_sha256_1"
 
-    main._upload_index_ready["images"] = False
     main.app.state.db = FakeDB([])
     main.app.state.db.images = IndexCollection([])
 
+    # Attempted on every call (no sticky cached flag): a dropped index
+    # or a new DB handle is picked up immediately instead of silently
+    # degrading dedup.
     assert main._ensure_upload_index(main.app.state.db) is True
+    assert main._ensure_upload_index(main.app.state.db) is True
+    assert main.app.state.db.images.calls == 2
     assert seen["args"] == ("original_sha256",)
     assert seen["kwargs"].get("unique") is True
     assert seen["kwargs"].get("sparse") is True
@@ -2381,3 +2390,73 @@ def test_upload_heal_drops_untranscodable_variant(healthy_state, monkeypatch):
     # Old variant file removed; no unreferenced leftovers.
     assert "odd.webp" not in store.buckets.get("newbucket", {})
     assert set(store.buckets.get("newbucket", {})) == {"odd.jpg"}
+
+
+def test_upload_heals_missing_variant_only(healthy_state):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((48, 48))
+    digest = hashlib.sha256(jpg).hexdigest()
+    doc = {
+        "name": "canon.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": "canon.webp",
+        "likes": 2,
+        "liked_by": ["carol"],
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+
+    puts = []
+
+    class CountingMinio(FakeMinioUpload):
+        def put_object(self, bucket, name, data, length, content_type=None):
+            puts.append(name)
+            return super().put_object(bucket, name, data, length, content_type)
+
+    store = CountingMinio()
+    store.buckets.setdefault("newbucket", {})["canon.jpg"] = jpg
+    main.app.state.minio_client = store
+
+    out = _upload_bytes(jpg, filename="other-name.jpg")
+    assert out["name"] == "canon.jpg"
+    # Original was already verified present: not re-uploaded.
+    assert puts == ["canon.webp"]
+    stored = main.app.state.db.images.docs[0]
+    assert stored["variant"] == "canon.webp"
+    assert stored["liked_by"] == ["carol"]
+    assert stored["likes"] == 2
+
+
+def test_upload_heal_drops_stale_variant(healthy_state, monkeypatch):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((32, 32))
+    digest = hashlib.sha256(jpg).hexdigest()
+    monkeypatch.setattr(main.variants, "make_webp_variant", lambda body: None)
+    doc = {
+        "name": "odd.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": "odd.webp",
+        "likes": 1,
+        "liked_by": ["dave"],
+        "bytes_saved": 100,
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+    store = FakeMinioUpload()
+    # Only the stale variant file survived; the original is gone.
+    store.buckets.setdefault("newbucket", {})["odd.webp"] = b"stale-variant-bytes"
+    main.app.state.minio_client = store
+
+    out = _upload_bytes(jpg, filename="other.jpg")
+    assert out["name"] == "odd.jpg"
+    stored = main.app.state.db.images.docs[0]
+    assert stored["variant"] is None
+    assert stored["bytes_saved"] == 0
+    assert "odd.webp" not in store.buckets["newbucket"]
+    assert store.buckets["newbucket"]["odd.jpg"] == jpg

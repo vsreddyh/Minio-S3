@@ -288,21 +288,18 @@ def startup_db_client():
     auth.ensure_user_index(getattr(app.state, "db", None))
 
 
-_upload_index_ready = {"images": False}
-
-
 def _ensure_upload_index(db) -> bool:
     """Unique sparse index on original_sha256 for upload dedup.
 
     Sparse: legacy docs without the field don't collide with each other.
-    Retried on every upload until it sticks; uploads proceed regardless
-    (frictionless ingestion wins over a temporarily open race window —
-    leftovers converge via python3 -m app.sha256_backfill).
+    Attempted on every upload (idempotent no-op once present) rather than
+    cached: a dropped index or a new DB handle is picked up immediately
+    instead of silently disabling dedup. Uploads proceed regardless of
+    the outcome — frictionless ingestion wins over a temporarily open
+    race window (leftovers converge via python3 -m app.sha256_backfill).
     """
     if db is None:
         return False
-    if _upload_index_ready["images"]:
-        return True
     try:
         db.images.create_index("original_sha256", unique=True, sparse=True)
     except Exception as e:
@@ -311,7 +308,6 @@ def _ensure_upload_index(db) -> bool:
             "uploads continue without dedup protection until it exists"
         )
         return False
-    _upload_index_ready["images"] = True
     return True
 
 

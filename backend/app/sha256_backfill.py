@@ -8,8 +8,9 @@ Walks image docs missing ``original_sha256``, streams each object from
 MinIO, and stores its SHA-256. Objects gone from MinIO cannot be hashed:
 by default they are left unhashed (and reported), since a later
 re-upload cannot match them to anything. Pass ``--prune-missing`` to
-delete those dead docs instead (they 404 everywhere; nothing references
-their bytes).
+delete those dead docs instead — but only after verifying no copy
+survives anywhere (MinIO *and* S3 are both checked; S3-only survivors
+are always kept).
 
 Identical bytes under two docs are converged, not duplicated: the first
 doc keeps the hash and absorbs the other's engagement (canonical voter
@@ -25,20 +26,150 @@ import sys
 
 from app.main import _display_views, _voter_ids
 
+_MISSING_S3_CODES = ("NoSuchKey", "NoSuchBucket", "NoSuchObject", "NotFound", "404")
+
+
+def _s3_configured() -> bool:
+    return bool(os.getenv("AWS_ACCESS_KEY_ID") and os.getenv("AWS_SECRET_ACCESS_KEY"))
+
+
+def _s3_error_code(err):
+    code = getattr(err, "code", None)
+    if code:
+        return code
+    resp = getattr(err, "response", None) or {}
+    if isinstance(resp, dict):
+        err_info = resp.get("Error") or {}
+        if isinstance(err_info, dict):
+            return err_info.get("Code")
+    return None
+
+
+def _check_s3(s3_client, bucket, key):
+    """Tri-state S3 presence: True / False (provably absent) / None (unknown).
+
+    Unknown covers a missing client with configured creds (transient
+    outage) and non-missing errors. Callers must not act on unknown.
+    """
+    if s3_client is None or not bucket:
+        return None
+    try:
+        s3_client.head_object(Bucket=bucket, Key=key)
+        return True
+    except Exception as e:
+        if _s3_error_code(e) in _MISSING_S3_CODES:
+            return False
+        return None
+
+
+def _minio_missing(err) -> bool:
+    """True only for a provably absent MinIO object (not outages/denials)."""
+    return getattr(err, "code", None) in _MISSING_S3_CODES
+
 
 def _doc_variant(doc):
-    variant = doc.get("variant")
+    variant = (doc or {}).get("variant")
     return variant if isinstance(variant, str) and variant else None
+
+
+def _tier_suggests_s3(doc):
+    return (doc or {}).get("tier") in ("hot", "s3")
+
+
+def _minio_delete_verified(minio_client, bucket, name, stats, context):
+    """Delete a MinIO object and confirm it is gone. Returns True only on
+    confirmed absence afterwards (missing already, or deleted + verified).
+    Anything else counts an error and returns False so callers keep the
+    referencing doc instead of orphaning bytes."""
+    try:
+        minio_client.stat_object(bucket, name)
+    except Exception as e:
+        if _s3_error_code(e) in _MISSING_S3_CODES:
+            return True
+        print(f"WARNING: cannot verify MinIO object {name!r} for {context}: {e}")
+        stats["errors"] += 1
+        return False
+    try:
+        minio_client.remove_object(bucket, name)
+    except Exception as e:
+        print(f"WARNING: minio delete failed for {name!r} during {context}: {e}")
+        stats["errors"] += 1
+        return False
+    try:
+        minio_client.stat_object(bucket, name)
+    except Exception as e:
+        if _s3_error_code(e) in _MISSING_S3_CODES:
+            return True
+        print(f"WARNING: minio delete unverified for {name!r} during {context}: {e}")
+        stats["errors"] += 1
+        return False
+    print(f"WARNING: minio delete did not take effect for {name!r} during {context}")
+    stats["errors"] += 1
+    return False
+
+
+def _s3_delete_verified(s3_client, bucket, name, stats, context):
+    """Same contract as _minio_delete_verified, for an S3 copy."""
+    try:
+        s3_client.head_object(Bucket=bucket, Key=name)
+    except Exception as e:
+        if _s3_error_code(e) in _MISSING_S3_CODES:
+            return True
+        print(f"WARNING: cannot verify S3 object {name!r} for {context}: {e}")
+        stats["errors"] += 1
+        return False
+    try:
+        s3_client.delete_object(Bucket=bucket, Key=name)
+    except Exception as e:
+        print(f"WARNING: s3 delete failed for {name!r} during {context}: {e}")
+        stats["errors"] += 1
+        return False
+    try:
+        s3_client.head_object(Bucket=bucket, Key=name)
+    except Exception as e:
+        if _s3_error_code(e) in _MISSING_S3_CODES:
+            return True
+        print(f"WARNING: s3 delete unverified for {name!r} during {context}: {e}")
+        stats["errors"] += 1
+        return False
+    print(f"WARNING: s3 delete did not take effect for {name!r} during {context}")
+    stats["errors"] += 1
+    return False
 
 
 def _merge_into_keeper(db, keeper_name, dup, minio_client, minio_bucket,
                        s3_client, s3_bucket, stats):
     """Fold a duplicate doc's engagement into the keeper and delete the
-    duplicate's doc + unreferenced bytes. Best-effort per step; errors
-    are logged and counted, never raised."""
+    duplicate's unreferenced bytes. Every destructive step is verified;
+    any failure aborts the merge (doc and engagement untouched) so a later
+    run retries instead of orphaning bytes. Never raises."""
     keeper = db.images.find_one({"name": keeper_name})
     if keeper is None:
         return False
+    dup_name = dup.get("name")
+    dup_keys = [k for k in [dup_name, _doc_variant(dup)] if k]
+
+    # Without a usable S3 client we can only merge docs that cannot have
+    # S3 copies: a hot/s3 tier means S3 was verified at promotion time, and
+    # configured-but-unreachable creds mean we simply cannot check.
+    s3_usable = bool(s3_client and s3_bucket)
+    if not s3_usable and (_s3_configured() or _tier_suggests_s3(dup) or _tier_suggests_s3(keeper)):
+        if _s3_configured():
+            print(f"WARNING: skipping merge of {dup_name!r}: possible S3 copies "
+                  f"but S3 is unreachable; retry when connected")
+        else:
+            print(f"WARNING: skipping merge of {dup_name!r}: tier suggests S3 "
+                  f"copies but no S3 client is configured; add credentials to converge")
+        stats["errors"] += 1
+        return False
+
+    for key in dup_keys:
+        if not _minio_delete_verified(minio_client, minio_bucket, key, stats, f"merge of {dup_name!r}"):
+            return False
+    if s3_usable:
+        for key in dup_keys:
+            if not _s3_delete_verified(s3_client, s3_bucket, key, stats, f"merge of {dup_name!r}"):
+                return False
 
     def _as_list(value):
         return value if isinstance(value, list) else []
@@ -54,22 +185,10 @@ def _merge_into_keeper(db, keeper_name, dup, minio_client, minio_bucket,
         print(f"ERROR: could not merge engagement into {keeper_name!r}: {e}")
         stats["errors"] += 1
         return False
-    for obj_name in [dup.get("name"), _doc_variant(dup)]:
-        if not obj_name:
-            continue
-        try:
-            minio_client.remove_object(minio_bucket, obj_name)
-        except Exception as e:
-            print(f"WARNING: minio delete failed for {obj_name!r}: {e}")
-        if s3_client is not None and s3_bucket:
-            try:
-                s3_client.delete_object(Bucket=s3_bucket, Key=obj_name)
-            except Exception as e:
-                print(f"WARNING: s3 delete failed for {obj_name!r}: {e}")
     try:
-        db.images.delete_one({"name": dup.get("name")})
+        db.images.delete_one({"name": dup_name})
     except Exception as e:
-        print(f"ERROR: could not delete duplicate doc {dup.get('name')!r}: {e}")
+        print(f"ERROR: could not delete duplicate doc {dup_name!r}: {e}")
         stats["errors"] += 1
         return False
     return True
@@ -93,6 +212,7 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
         "missing_objects": 0,
         "merged": 0,
         "pruned": 0,
+        "s3_only": 0,
         "errors": 0,
     }
     try:
@@ -129,19 +249,47 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
                     obj.release_conn()
                 except Exception:
                     pass
-        except Exception:
-            if prune_missing:
-                try:
-                    db.images.delete_one({"name": name})
-                    stats["pruned"] += 1
-                    print(f"WARNING: pruned dead doc without object: {name!r}")
-                except Exception as e:
-                    print(f"ERROR: could not prune dead doc {name!r}: {e}")
-                    stats["errors"] += 1
+        except Exception as e:
+            if not _minio_missing(e):
+                # Outage or denial, not absence: keep the doc and retry later.
+                print(f"WARNING: cannot verify object for {name!r}: {e}; keeping doc")
+                stats["missing_objects"] += 1
+                continue
+            # Object provably absent from MinIO. Only prune when S3 cannot
+            # hold a copy either (checked below).
+            if s3_client is not None and s3_bucket:
+                s3_state = _check_s3(s3_client, s3_bucket, name)
+            elif _s3_configured() or _tier_suggests_s3(d):
+                # Creds exist but the client is down, or the tier hints at
+                # copies from an earlier credentialed period: unknown.
+                s3_state = None
             else:
+                # No creds and a cold/unset tier: no S3 copy could exist.
+                s3_state = False
+            if s3_state is True:
+                print(f"INFO: {name!r} is S3-only; keeping doc (leaving hash unset)")
+                stats["s3_only"] += 1
+                continue
+            if s3_state is None:
+                print(f"WARNING: cannot verify S3 state for {name!r}; keeping doc")
+                stats["missing_objects"] += 1
+                continue
+            variant = _doc_variant(d)
+            if variant:
+                if not _minio_delete_verified(minio_client, minio_bucket, variant, stats, f"prune of {name!r}"):
+                    continue
+            if not prune_missing:
                 print(f"WARNING: object missing for {name!r}; leaving unhashed")
                 print("  (re-run with --prune-missing to delete such dead docs)")
                 stats["missing_objects"] += 1
+                continue
+            try:
+                db.images.delete_one({"name": name})
+                stats["pruned"] += 1
+                print(f"WARNING: pruned dead doc without object: {name!r}")
+            except Exception as e:
+                print(f"ERROR: could not prune dead doc {name!r}: {e}")
+                stats["errors"] += 1
             continue
         keeper = seen.get(digest)
         if keeper is not None and keeper != name:
