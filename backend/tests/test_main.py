@@ -531,6 +531,45 @@ def test_migration_dedupes_voters(healthy_state):
     assert doc["liked_by"] == ["a", "b"]
 
 
+def test_blank_voters_ignored(healthy_state):
+    main.app.state.db = FakeDB(
+        [
+            {
+                "name": "blanks.png",
+                "createdAt": "2026-01-01T00:00:00",
+                "likes": 3,
+                "liked_by": ["", "   ", "a"],
+            }
+        ]
+    )
+    main.app.state.minio_client = None
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+
+    assert main.list_images()[0]["likes"] == 1
+
+    main._ensure_likes_fields()
+    doc = main.app.state.db.images.docs[0]
+    assert doc["likes"] == 1
+    assert doc["liked_by"] == ["a"]
+
+
+def test_int_env_falls_back_on_empty_or_typo(monkeypatch, capsys):
+    monkeypatch.setenv("LIKE_RATE_LIMIT", "")
+    assert main._int_env("LIKE_RATE_LIMIT", 30) == 30
+    monkeypatch.setenv("LIKE_RATE_LIMIT", "30/min")
+    assert main._int_env("LIKE_RATE_LIMIT", 30) == 30
+    assert "WARNING" in capsys.readouterr().out
+    monkeypatch.setenv("LIKE_RATE_LIMIT", "45")
+    assert main._int_env("LIKE_RATE_LIMIT", 30) == 45
+
+
+def test_invalid_proxy_cidr_warns_and_keeps_valid(capsys):
+    nets = main._parse_trusted_proxy_cidrs("10.0.0.0/33, 10.0.0.0/8")
+    assert nets == [ipaddress.ip_network("10.0.0.0/8")]
+    assert "10.0.0.0/33" in capsys.readouterr().out
+
+
 def test_redis_stuck_key_gets_ttl_and_recovers(healthy_state):
     r = FakeRedisWindow()
     main.app.state.redis = r

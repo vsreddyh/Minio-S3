@@ -42,8 +42,21 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://:redispassword123@localhost:6379/0")
 # print(f"AWS S3 Config: {AWS_ACCESS_KEY_ID}, {AWS_REGION}, {AWS_S3_BUCKET}")
 
 # Likes rate limit: max state-changing like/unlike actions per caller per window.
-LIKE_RATE_LIMIT = int(os.getenv("LIKE_RATE_LIMIT", "30"))
-LIKE_RATE_WINDOW_S = int(os.getenv("LIKE_RATE_WINDOW_S", "60"))
+def _int_env(name: str, default: int) -> int:
+    """Bare-int env with a safe fallback: empty/missing/typo'd values warn
+    and use the default instead of crashing the import (and the boot)."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        print(f"WARNING: invalid {name}={raw!r}; using default {default}")
+        return default
+
+
+LIKE_RATE_LIMIT = _int_env("LIKE_RATE_LIMIT", 30)
+LIKE_RATE_WINDOW_S = _int_env("LIKE_RATE_WINDOW_S", 60)
 # In-memory fallback when Redis is unavailable (per-process only).
 _like_rate_buckets: dict = {}
 
@@ -52,16 +65,19 @@ _like_rate_buckets: dict = {}
 # ignored and the direct peer IP identifies the caller. Only set this when
 # the backend is actually behind those proxies, otherwise anyone can mint
 # identities via a spoofed header.
-def _parse_trusted_proxy_cidrs() -> list:
+def _parse_trusted_proxy_cidrs(raw: str | None = None) -> list:
+    parsed = os.getenv("TRUSTED_PROXY_CIDRS", "") if raw is None else raw
     nets = []
-    for part in os.getenv("TRUSTED_PROXY_CIDRS", "").split(","):
+    for part in parsed.split(","):
         part = part.strip()
         if not part:
             continue
         try:
             nets.append(ipaddress.ip_network(part, strict=False))
         except ValueError:
-            pass
+            # Loud skip: a silent drop would collapse a proxied deployment
+            # to one shared identity with no hint why.
+            print(f"WARNING: ignoring invalid TRUSTED_PROXY_CIDRS entry: {part!r}")
     return nets
 
 
@@ -196,7 +212,7 @@ def _voter_ids(value) -> list:
         return []
     voters = []
     for v in value:
-        if isinstance(v, str) and v not in voters:
+        if isinstance(v, str) and v.strip() and v not in voters:
             voters.append(v)
     return voters
 
