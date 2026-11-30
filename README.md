@@ -20,9 +20,10 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
 - `GET /images` resolves each image to a presigned URL: Redis → tier-aware
   store (`hot` images S3 first, otherwise MinIO first, 1h URLs) → fallback
   store, then caches in Redis. There is no pagination: every document is
-  returned. `object_url` is `null` when an object exists in neither store
-  (after the next tiering run invalidates any cached URL), and
-  that does not fail the rest of the listing.
+  returned. `object_url` is `null` when the object can't be resolved from
+  the reachable stores right now — missing, or a store unreachable or
+  unconfigured — and that does not fail the rest of the listing. (A cached
+  URL from before an outage may still be served; nulls are never cached.)
 - `GET /images/file/{name}` streams the object bytes — MinIO first, S3
   fallback. 404 when the object is provably in neither store; 500 when a
   MinIO outage can't be compensated by S3; 503 when no storage backend is
@@ -85,7 +86,9 @@ compose-internal `backend:8000` hostname.
 
 Services: `frontend`, `backend` (`vsreddyh/minios3backend`), `mongo:noble`,
 `redis:latest`, `minio/minio:latest` — see `docker-compose.yml`.
-The backend needs AWS credentials + MinIO/S3 bucket env (see `.env.example`).
+The backend needs MinIO/S3 bucket env (see `.env.example`) and optionally
+AWS credentials for hot promotion and S3 reads; without them everything
+stays MinIO-only.
 
 ## Run backend locally
 

@@ -712,15 +712,25 @@ def get_image_file(name: str):
     """Return the image bytes by object name: MinIO first, S3 fallback.
 
     The S3 fallback serves tier-`s3` survivors whose MinIO copy is gone.
-    404 when the object is provably in neither store; 500 when a MinIO
-    outage can't be compensated by S3; 503 when no storage backend is
-    available at all.
+    404 only when every checked store provably lacks the object (an
+    unconfigured S3 counts as lacking it — nothing of ours could be
+    there). 503 when a needed store can't be verified (never connected
+    or errored opaquely). 500 when a MinIO mid-request failure can't be
+    compensated by S3; 503 when no storage backend is available at all.
     """
     minio_client = getattr(app.state, "minio_client", None)
     s3_client = getattr(app.state, "s3_client", None)
     if minio_client is None and s3_client is None:
         raise HTTPException(status_code=503, detail="Storage not available")
 
+    # S3 without creds was never usable, so it cannot hide a copy of ours.
+    s3_configured = bool(
+        os.getenv("AWS_ACCESS_KEY_ID") and os.getenv("AWS_SECRET_ACCESS_KEY")
+    )
+    minio_missing = False
+    s3_missing = False
+    minio_unknown = minio_client is None
+    s3_unknown = s3_client is None and s3_configured
     minio_error = None
     if minio_client is not None:
         try:
@@ -739,16 +749,17 @@ def get_image_file(name: str):
             headers = {"Content-Disposition": f'inline; filename="{name}"'}
             return StreamingResponse(minio_stream(), media_type=media_type, headers=headers)
         except S3Error as e:
-            if _s3_error_code(e) not in _MISSING_S3_CODES:
+            if _s3_error_code(e) in _MISSING_S3_CODES:
+                minio_missing = True
+            else:
                 # MinIO-side failure (denied, broken bucket, ...): S3 may
-                # still serve, so stash and try it like the generic path.
+                # still serve, but MinIO state is now unknown, not missing.
                 print(f"MinIO file read failed for {name!r}: {e}")
+                minio_unknown = True
                 minio_error = e
-            # else: missing in MinIO, try S3 below
         except Exception as e:
-            # Unreachable MinIO counts as missing here iff S3 can serve;
-            # otherwise the outage still surfaces as a 500 below.
             print(f"MinIO file read failed for {name!r}: {e}")
+            minio_unknown = True
             minio_error = e
 
     if s3_client is not None:
@@ -772,12 +783,19 @@ def get_image_file(name: str):
         except HTTPException:
             raise
         except Exception as e:
-            if not _is_s3_not_found(e):
-                raise HTTPException(status_code=500, detail=f"S3 error: {e}")
-            # else: missing in S3 too — fall through to 404/500 below.
+            if _is_s3_not_found(e):
+                s3_missing = True
+            else:
+                print(f"S3 file read failed for {name!r}: {e}")
+                s3_unknown = True
 
+    s3_absent = s3_missing or (s3_client is None and not s3_configured)
+    if minio_missing and s3_absent:
+        raise HTTPException(status_code=404, detail="Image not found")
     if minio_error is not None:
         raise HTTPException(status_code=500, detail=f"MinIO error: {minio_error}")
+    if minio_unknown or s3_unknown:
+        raise HTTPException(status_code=503, detail="Storage not available")
     raise HTTPException(status_code=404, detail="Image not found")
 
 

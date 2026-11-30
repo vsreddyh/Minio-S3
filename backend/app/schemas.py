@@ -15,7 +15,8 @@ class Image(BaseModel):
 
 
 class ImageOut(BaseModel):
-    # None when the object cannot be resolved in MinIO or S3; a single missing
+    # None when the object cannot currently be resolved from the reachable
+    # stores (missing, unreachable, or unconfigured); a single unresolvable
     # object should not fail the whole listing.
     object_url: Optional[str] = None
     name: str

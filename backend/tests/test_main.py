@@ -1136,3 +1136,48 @@ def test_file_minio_no_bucket_falls_back_to_s3_or_404(healthy_state):
     with pytest.raises(HTTPException) as exc:
         main.get_image_file("a.png")
     assert exc.value.status_code == 404
+
+
+def test_file_minio_unknown_s3_missing_is_503(healthy_state):
+    main.app.state.minio_client = None
+    main.app.state.s3_client = FakeS3File({})
+
+    with pytest.raises(HTTPException) as exc:
+        main.get_image_file("a.png")
+    assert exc.value.status_code == 503
+
+
+def test_file_minio_missing_s3_unconfigured_is_404(
+    healthy_state, monkeypatch
+):
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    main.app.state.minio_client = FakeMinioMissing()
+    main.app.state.s3_client = None
+
+    with pytest.raises(HTTPException) as exc:
+        main.get_image_file("a.png")
+    assert exc.value.status_code == 404
+
+
+def test_file_minio_missing_s3_outage_is_503(healthy_state, monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    main.app.state.minio_client = FakeMinioMissing()
+    main.app.state.s3_client = None
+
+    with pytest.raises(HTTPException) as exc:
+        main.get_image_file("a.png")
+    assert exc.value.status_code == 503
+
+
+def test_list_images_outage_resolves_null(healthy_state):
+    main.app.state.minio_client = FakeMinioDown()
+    main.app.state.s3_client = None
+    main.app.state.redis = None
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    docs = main.list_images()
+    assert docs[0]["object_url"] is None
