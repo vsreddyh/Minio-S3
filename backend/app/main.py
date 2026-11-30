@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from typing import List
 from datetime import datetime, timedelta
 import asyncio
+import hashlib
 import ipaddress
 import os
 import time
@@ -283,7 +284,31 @@ def startup_db_client():
     _ensure_views_fields()
     _ensure_tiering_fields()
     _ensure_variant_fields()
+    _ensure_upload_index(getattr(app.state, "db", None))
     auth.ensure_user_index(getattr(app.state, "db", None))
+
+
+def _ensure_upload_index(db) -> bool:
+    """Unique sparse index on original_sha256 for upload dedup.
+
+    Sparse: legacy docs without the field don't collide with each other.
+    Attempted on every upload (idempotent no-op once present) rather than
+    cached: a dropped index or a new DB handle is picked up immediately
+    instead of silently disabling dedup. Uploads proceed regardless of
+    the outcome — frictionless ingestion wins over a temporarily open
+    race window (leftovers converge via python3 -m app.sha256_backfill).
+    """
+    if db is None:
+        return False
+    try:
+        db.images.create_index("original_sha256", unique=True, sparse=True)
+    except Exception as e:
+        print(
+            f"WARNING: could not create images.original_sha256 index ({e}); "
+            "uploads continue without dedup protection until it exists"
+        )
+        return False
+    return True
 
 
 def _ensure_variant_fields() -> None:
@@ -1044,6 +1069,98 @@ def _is_s3_not_found(e: Exception) -> bool:
     return _s3_error_code(e) in _MISSING_S3_CODES
 
 
+def _s3_forget_best_effort(key, context):
+    """Best-effort S3 removal for upload-path cleanup. Never raises.
+
+    Verified (head/delete/head): a stale variant left in S3 would be
+    served S3-first for hot docs forever, since tiering only copies a
+    variant whose S3 key is absent. Failures warn; the upload itself
+    still succeeds.
+    """
+    s3_client = getattr(app.state, "s3_client", None)
+    if s3_client is None or not AWS_S3_BUCKET or not key:
+        return
+    try:
+        try:
+            s3_client.head_object(Bucket=AWS_S3_BUCKET, Key=key)
+        except Exception as e:
+            if _s3_error_code(e) in _MISSING_S3_CODES:
+                return
+            print(f"WARNING: cannot verify S3 object {key!r} for {context}: {e}")
+            return
+        try:
+            s3_client.delete_object(Bucket=AWS_S3_BUCKET, Key=key)
+        except Exception as e:
+            print(f"WARNING: S3 cleanup failed for {key!r} during {context}: {e}")
+            return
+        try:
+            s3_client.head_object(Bucket=AWS_S3_BUCKET, Key=key)
+        except Exception as e:
+            if _s3_error_code(e) in _MISSING_S3_CODES:
+                return
+            print(f"WARNING: S3 cleanup unverified for {key!r} during {context}: {e}")
+            return
+        print(f"WARNING: S3 cleanup did not take effect for {key!r} during {context}")
+    except Exception as e:
+        print(f"WARNING: S3 cleanup failed for {key!r} during {context}: {e}")
+
+
+def _s3_refresh_variant_best_effort(key, body, context):
+    """Refresh a surviving S3 variant with freshly written bytes. Never raises.
+
+    Same-name variant rewrites leave the S3 copy stale; tiering will not
+    recopy a present key, so hot docs would serve it S3-first forever.
+    Refresh inline when a copy exists (no-op when absent — tiering copies
+    on promotion); if the refresh fails, drop the key so tiering recopies
+    fresh bytes later instead of serving stale ones.
+    """
+    s3_client = getattr(app.state, "s3_client", None)
+    if s3_client is None or not AWS_S3_BUCKET or not key or not body:
+        return
+    try:
+        s3_client.head_object(Bucket=AWS_S3_BUCKET, Key=key)
+    except Exception as e:
+        if _s3_error_code(e) in _MISSING_S3_CODES:
+            return
+        print(f"WARNING: cannot verify S3 variant {key!r} for {context}: {e}")
+        return
+    try:
+        s3_client.put_object(
+            Bucket=AWS_S3_BUCKET, Key=key, Body=body, ContentType="image/webp"
+        )
+    except Exception as e:
+        print(f"WARNING: S3 variant refresh failed for {key!r} during {context}: {e}")
+        _s3_forget_best_effort(key, context)
+
+
+def _minio_forget_verified(minio_client, bucket, key, context, attempts=3):
+    """Verified MinIO removal with retries. Never raises.
+
+    Returns True only on confirmed absence. A lost upload race leaves
+    uuid-named objects no doc references (the backfill only converges
+    referenced docs), so an unverified orphan leaks permanently — retry
+    transient blips and report loudly instead of warning once.
+    """
+    for attempt in range(max(int(attempts), 1)):
+        try:
+            minio_client.remove_object(bucket, key)
+        except Exception as e:
+            print(f"WARNING: orphan cleanup failed for {key!r} during {context} "
+                  f"(attempt {attempt + 1}): {e}")
+            continue
+        try:
+            minio_client.stat_object(bucket, key)
+        except Exception as e:
+            if _s3_error_code(e) in _MISSING_S3_CODES:
+                return True
+            print(f"WARNING: orphan cleanup unverified for {key!r} during {context} "
+                  f"(attempt {attempt + 1}): {e}")
+            continue
+        print(f"WARNING: orphan cleanup did not take effect for {key!r} during {context} "
+              f"(attempt {attempt + 1})")
+    return False
+
+
 @app.post("/images/upload", response_model=dict)
 async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)):
     """Upload a file to MinIO and persist metadata to MongoDB.
@@ -1071,6 +1188,11 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
             content={"detail": "Database not available"},
         )
 
+    # Retry the dedup index until it sticks: without it same-bytes races
+    # could double-store (uploads stay open regardless — worst case is
+    # a wasted copy, never a failed upload).
+    _ensure_upload_index(app.state.db)
+
     # create bucket if not exists
     try:
         found = minio_client.bucket_exists(MINIO_BUCKET)
@@ -1082,27 +1204,118 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
             content={"detail": f"MinIO error: {e}"},
         )
 
-    # pick a safe object name
-    ext = ""
-    if "." in file.filename:
-        ext = file.filename.split(".")[-1]
-    obj_name = f"{uuid4().hex}.{ext}" if ext else uuid4().hex
-
-    # read bytes and upload to MinIO
+    # read bytes and check for a byte-identical upload first.
     body = await file.read()
+    digest = hashlib.sha256(body).hexdigest()
     try:
-        minio_client.put_object(
-            MINIO_BUCKET,
-            obj_name,
-            data=io.BytesIO(body),
-            length=len(body),
-            content_type=file.content_type,
-        )
-    except S3Error as e:
+        existing = app.state.db.images.find_one({"original_sha256": digest})
+    except Exception as e:
+        print(f"image lookup failed: {e}")
         return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"detail": f"MinIO upload failed: {e}"},
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "Database not available"},
         )
+    heal = False
+    heal_variant = False
+    if existing is not None:
+        try:
+            minio_client.stat_object(MINIO_BUCKET, existing["name"])
+            claimed = existing.get("variant")
+            if isinstance(claimed, str) and claimed:
+                try:
+                    minio_client.stat_object(MINIO_BUCKET, claimed)
+                except S3Error as se:
+                    if _s3_error_code(se) in _MISSING_S3_CODES:
+                        heal_variant = True
+                except Exception:
+                    pass
+            if not heal_variant:
+                if not (isinstance(existing.get("variant"), str) and existing.get("variant")):
+                    # Variant-less doc: a fresh transcode may now yield a
+                    # variant (quality change, Pillow upgrade). Regenerate
+                    # in place so the doc does not stay variant-less
+                    # forever; engagement history untouched.
+                    try:
+                        fresh = await asyncio.to_thread(variants.make_webp_variant, body)
+                    except Exception as e:
+                        print(f"WARNING: variant regen transcode failed for {existing['name']!r}: {e}")
+                        fresh = None
+                    fresh_info = variants.select_variant(existing["name"], body, fresh)
+                    if fresh_info["variant"]:
+                        try:
+                            minio_client.put_object(
+                                MINIO_BUCKET,
+                                fresh_info["variant"],
+                                data=io.BytesIO(fresh),
+                                length=len(fresh),
+                                content_type="image/webp",
+                            )
+                        except Exception as e:
+                            print(f"WARNING: variant regen upload failed for {existing['name']!r}: {e}")
+                        else:
+                            _s3_refresh_variant_best_effort(
+                                fresh_info["variant"], fresh,
+                                f"regen for {existing['name']!r}")
+                            try:
+                                app.state.db.images.update_one(
+                                    {"name": existing["name"]},
+                                    {"$set": {
+                                        "variant": fresh_info["variant"],
+                                        "variant_bytes": fresh_info["variant_bytes"],
+                                        "original_bytes": fresh_info["original_bytes"],
+                                        "bytes_saved": fresh_info["bytes_saved"],
+                                    }},
+                                )
+                            except Exception as e:
+                                print(f"WARNING: variant regen metadata update failed for {existing['name']!r}: {e}")
+                                try:
+                                    minio_client.remove_object(MINIO_BUCKET, fresh_info["variant"])
+                                except Exception:
+                                    pass
+                created = existing.get("createdAt")
+                return {
+                    "name": existing["name"],
+                    "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
+                }
+            print(f"variant missing for re-uploaded bytes; healing {claimed!r} in place")
+            obj_name = existing["name"]
+        except S3Error as e:
+            if _s3_error_code(e) not in _MISSING_S3_CODES:
+                # Unverifiable, not missing: hand back the canonical doc;
+                # the next upload retries the heal.
+                print(f"WARNING: cannot verify canonical object for re-upload: {e}")
+                created = existing.get("createdAt")
+                return {
+                    "name": existing["name"],
+                    "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
+                }
+            print(f"canonical object for re-uploaded bytes is gone; healing {existing['name']!r} in place")
+            obj_name = existing["name"]
+            heal = True
+        except Exception as e:
+            print(f"WARNING: cannot verify canonical object for re-upload: {e}")
+            created = existing.get("createdAt")
+            return {
+                "name": existing["name"],
+                "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
+            }
+    else:
+        # pick a safe object name for a genuinely new upload
+        ext = ""
+        if "." in file.filename:
+            ext = file.filename.split(".")[-1]
+        obj_name = f"{uuid4().hex}.{ext}" if ext else uuid4().hex
+    # (Re)store the original bytes, unless we are only healing a missing
+    # variant over an already-verified original (re-putting identical bytes
+    # would be a wasted large write).
+    if heal or existing is None:
+        try:
+            minio_client.put_object(MINIO_BUCKET, obj_name, data=io.BytesIO(body), length=len(body), content_type=file.content_type)
+        except S3Error as e:
+            return JSONResponse(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                content={"detail": f"MinIO upload failed: {e}"},
+            )
 
     # Transcode alongside the original (never fails the upload: junk in,
     # no variant out). Runs in a thread so Pillow (method=6, slowest/best)
@@ -1128,10 +1341,56 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
 
     created_dt = datetime.utcnow()
 
+    if heal or heal_variant:
+        # Re-upload of identical bytes whose stored bytes went missing:
+        # bytes are restored under the same names; engagement history
+        # untouched. Covers a missing original, a missing variant, or both.
+        old_variant = existing.get("variant")
+        if not (isinstance(old_variant, str) and old_variant):
+            old_variant = None
+        if old_variant and old_variant != variant_info["variant"]:
+            # Stale variant file (transcode now yields nothing): remove it so
+            # it cannot linger unreferenced while the doc points elsewhere.
+            # The variant rides tiering to S3, so the S3 copy must go too —
+            # otherwise it lingers with no referencing doc forever.
+            try:
+                minio_client.remove_object(MINIO_BUCKET, old_variant)
+            except Exception as e:
+                print(f"WARNING: stale variant cleanup failed for {old_variant!r}: {e}")
+            _s3_forget_best_effort(old_variant, f"heal of {obj_name!r}")
+        elif variant_info["variant"]:
+            # Same variant name with freshly written bytes: refresh a
+            # surviving S3 copy so hot docs do not serve stale bytes
+            # S3-first until the next tiering run (no-op when S3 holds no
+            # copy — tiering copies on promotion).
+            _s3_refresh_variant_best_effort(
+                variant_info["variant"], variant, f"heal of {obj_name!r}"
+            )
+        try:
+            app.state.db.images.update_one(
+                {"name": obj_name},
+                {
+                    "$set": {
+                        "variant": variant_info["variant"],
+                        "variant_bytes": variant_info["variant_bytes"],
+                        "original_bytes": variant_info["original_bytes"],
+                        "bytes_saved": variant_info["bytes_saved"],
+                    }
+                },
+            )
+        except Exception as e:
+            print(f"WARNING: heal metadata update failed for {obj_name!r}: {e}")
+        created = existing.get("createdAt")
+        return {
+            "name": obj_name,
+            "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
+        }
+
     # persist metadata in MongoDB and return result
     doc = {
         "name": obj_name,
         "createdAt": created_dt,
+        "original_sha256": digest,
         "likes": 0,
         "liked_by": [],
         "views": 0,
@@ -1143,7 +1402,43 @@ async def upload_image(file: UploadFile = File(...), createdAt: str = Form(None)
         "original_bytes": variant_info["original_bytes"],
         "bytes_saved": variant_info["bytes_saved"],
     }
-    app.state.db.images.insert_one(doc)
+    try:
+        app.state.db.images.insert_one(doc)
+    except DuplicateKeyError:
+        # Lost a same-bytes race with a concurrent upload: delete what this
+        # request just stored (original + variant are orphans now) and
+        # return the winner instead of a second copy. S3 needs no cleanup:
+        # tiering only copies referenced docs, so these uuid names never
+        # reached S3. MinIO deletes are retried and verified — an
+        # unverified orphan is unreferenced forever (the backfill only
+        # converges referenced docs), so a persistent failure is an ERROR.
+        for orphan in [obj_name] + (
+            [variant_info["variant"]] if variant_info["variant"] else []
+        ):
+            if not _minio_forget_verified(
+                minio_client, MINIO_BUCKET, orphan, f"race loser {digest[:12]}..."
+            ):
+                print(f"ERROR: orphan {orphan!r} may still exist after race loss; "
+                      f"no doc references it and no worker revisits it")
+        try:
+            existing = app.state.db.images.find_one({"original_sha256": digest})
+        except Exception as e:
+            print(f"image lookup failed for duplicate upload: {e}")
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"detail": "Database not available"},
+            )
+        if existing is not None:
+            created = existing.get("createdAt")
+            return {
+                "name": existing["name"],
+                "createdAt": created.isoformat() if hasattr(created, "isoformat") else created,
+            }
+        print(f"WARNING: duplicate winner vanished for hash {digest[:12]}...")
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "Database not available"},
+        )
     return {"name": obj_name, "createdAt": created_dt.isoformat()}
 
 

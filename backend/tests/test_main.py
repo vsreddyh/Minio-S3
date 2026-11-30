@@ -1371,6 +1371,19 @@ class FakeMinioUpload(FakeMinio):
     def put_object(self, bucket, name, data, length, content_type=None):
         self.buckets.setdefault(bucket, {})[name] = data.read()
 
+    def remove_object(self, bucket, name):
+        self.buckets.get(bucket, {}).pop(name, None)
+
+    def stat_object(self, bucket, name):
+        if name not in self.buckets.get(bucket, {}):
+            raise S3Error("NoSuchKey", "missing", "", "", "", None)
+        return SimpleNamespace(content_type="image/png")
+
+    def get_object(self, bucket, name):
+        if name not in self.buckets.get(bucket, {}):
+            raise S3Error("NoSuchKey", "missing", "", "", "", None)
+        return FakeBytesObj(self.buckets[bucket][name])
+
 
 class FakeMinioFiles(FakeMinio):
     def __init__(self, files):
@@ -2079,3 +2092,595 @@ def test_listing_drops_rotated_public_cached_url(healthy_state, monkeypatch):
 
     docs = main.list_images()
     assert docs[0]["object_url"] == "public-url:a.png"
+
+
+def _upload_bytes(data, filename="photo.jpg", ctype="image/jpeg"):
+    from fastapi import UploadFile
+
+    async def run():
+        return await main.upload_image(
+            UploadFile(
+                file=io.BytesIO(data),
+                filename=filename,
+                headers={"content-type": ctype},
+            )
+        )
+
+    return asyncio.run(run())
+
+
+def test_upload_duplicate_bytes_returns_existing(healthy_state):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((64, 48))
+    main.app.state.db = FakeDB([])
+    store = FakeMinioUpload()
+    main.app.state.minio_client = store
+
+    first = _upload_bytes(jpg)
+    second = _upload_bytes(jpg)
+    assert first["name"] == second["name"]
+    assert len(main.app.state.db.images.docs) == 1
+    assert len(store.buckets["newbucket"]) == 2  # original + its variant
+    doc = main.app.state.db.images.docs[0]
+    assert doc["original_sha256"] == hashlib.sha256(jpg).hexdigest()
+
+
+def test_upload_different_bytes_stores_both(healthy_state):
+    from test_variants import photo_jpeg
+
+    main.app.state.db = FakeDB([])
+    store = FakeMinioUpload()
+    main.app.state.minio_client = store
+
+    first = _upload_bytes(photo_jpeg((32, 32)), filename="a.jpg")
+    second = _upload_bytes(photo_jpeg((48, 48)), filename="b.jpg")
+    assert first["name"] != second["name"]
+    assert len(main.app.state.db.images.docs) == 2
+
+
+def test_upload_race_returns_winner(healthy_state):
+    import hashlib
+
+    from pymongo.errors import DuplicateKeyError
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((32, 32))
+    digest = hashlib.sha256(jpg).hexdigest()
+    winner = {
+        "name": "winner.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+    }
+
+    class RaceCollection(FakeCollection):
+        """Simulates losing a same-bytes race: our check finds nothing,
+        the concurrent uploader's doc lands before our insert."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._finds = 0
+
+        def find_one(self, filt=None, proj=None):
+            self._finds += 1
+            if self._finds == 1:
+                return None
+            return dict(winner)
+
+        def insert_one(self, doc):
+            raise DuplicateKeyError("E11000 duplicate key")
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = RaceCollection([])
+    store = FakeMinioUpload()
+    main.app.state.minio_client = store
+
+    out = _upload_bytes(jpg)
+    assert out["name"] == "winner.jpg"
+    assert out["createdAt"] == "2026-01-01T00:00:00"
+    # Loser's MinIO objects were cleaned up, not orphaned.
+    assert store.buckets.get("newbucket", {}) == {}
+
+
+def test_upload_reread_failure_is_503(healthy_state):
+    import hashlib
+
+    from pymongo.errors import DuplicateKeyError
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((32, 32))
+
+    class FlakyFindCollection(FakeCollection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._finds = 0
+
+        def find_one(self, filt=None, proj=None):
+            self._finds += 1
+            if self._finds == 1:
+                return None
+            raise RuntimeError("mongo timeout")
+
+        def insert_one(self, doc):
+            raise DuplicateKeyError("E11000 duplicate key")
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = FlakyFindCollection([])
+    main.app.state.minio_client = FakeMinioUpload()
+
+    async def run():
+        from fastapi import UploadFile
+
+        return await main.upload_image(
+            UploadFile(
+                file=io.BytesIO(jpg),
+                filename="a.jpg",
+                headers={"content-type": "image/jpeg"},
+            )
+        )
+
+    import asyncio as _asyncio
+
+    resp = _asyncio.run(run())
+    assert resp.status_code == 503
+
+
+def test_upload_lookup_failure_is_503(healthy_state):
+    from test_variants import photo_jpeg
+
+    class BoomFind(FakeCollection):
+        def find_one(self, *args, **kwargs):
+            raise RuntimeError("mongo timeout")
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = BoomFind([])
+    main.app.state.minio_client = FakeMinioUpload()
+
+    async def run():
+        from fastapi import UploadFile
+
+        return await main.upload_image(
+            UploadFile(
+                file=io.BytesIO(photo_jpeg((16, 16))),
+                filename="a.jpg",
+                headers={"content-type": "image/jpeg"},
+            )
+        )
+
+    import asyncio as _asyncio
+
+    resp = _asyncio.run(run())
+    assert resp.status_code == 503
+
+
+def test_ensure_upload_index_is_sparse_unique(healthy_state):
+    seen = {}
+
+    class IndexCollection(FakeCollection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.calls = 0
+
+        def create_index(self, *args, **kwargs):
+            self.calls += 1
+            seen["args"] = args
+            seen["kwargs"] = kwargs
+            return "original_sha256_1"
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = IndexCollection([])
+
+    # Attempted on every call (no sticky cached flag): a dropped index
+    # or a new DB handle is picked up immediately instead of silently
+    # degrading dedup.
+    assert main._ensure_upload_index(main.app.state.db) is True
+    assert main._ensure_upload_index(main.app.state.db) is True
+    assert main.app.state.db.images.calls == 2
+    assert seen["args"] == ("original_sha256",)
+    assert seen["kwargs"].get("unique") is True
+    assert seen["kwargs"].get("sparse") is True
+
+
+def test_upload_heals_missing_canonical_object(healthy_state):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((64, 48))
+    digest = hashlib.sha256(jpg).hexdigest()
+    doc = {
+        "name": "canon.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "likes": 3,
+        "liked_by": ["alice"],
+        "views": 5,
+        "variant": "canon.webp",
+        "variant_bytes": 10,
+        "original_bytes": len(jpg),
+        "bytes_saved": 1,
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+    # Object gone from MinIO (out-of-band delete), doc says otherwise.
+    store = FakeMinioUpload()
+    main.app.state.minio_client = store
+
+    out = _upload_bytes(jpg, filename="other-name.jpg")
+    assert out["name"] == "canon.jpg"
+
+    stored = main.app.state.db.images.docs[0]
+    assert stored["likes"] == 3
+    assert stored["liked_by"] == ["alice"]
+    assert stored["views"] == 5
+    assert stored["variant"] == "canon.webp"
+    assert stored["variant_bytes"] > 0
+    assert stored["original_bytes"] == len(jpg)
+    # Bytes healed in place under the same names.
+    assert set(store.buckets["newbucket"]) == {"canon.jpg", "canon.webp"}
+
+
+class CountingMinioUpload(FakeMinioUpload):
+    def __init__(self):
+        super().__init__()
+        self.puts = []
+
+    def put_object(self, bucket, name, data, length, content_type=None):
+        self.puts.append(name)
+        return super().put_object(bucket, name, data, length, content_type)
+
+
+def test_upload_heals_missing_variant_only(healthy_state):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((64, 48))
+    digest = hashlib.sha256(jpg).hexdigest()
+    doc = {
+        "name": "canon.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": "canon.webp",
+        "variant_bytes": 10,
+        "original_bytes": len(jpg),
+        "bytes_saved": 1,
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+    # Original present, variant file missing: heal only the variant.
+    store = CountingMinioUpload()
+    store.buckets.setdefault("newbucket", {})["canon.jpg"] = jpg
+    main.app.state.minio_client = store
+
+    out = _upload_bytes(jpg, filename="other-name.jpg")
+    assert out["name"] == "canon.jpg"
+    # Only the variant was (re)stored; the original was not rewritten.
+    assert store.puts == ["canon.webp"]
+    stored = main.app.state.db.images.docs[0]
+    assert stored["variant"] == "canon.webp"
+    assert stored["variant_bytes"] > 0
+
+
+def test_upload_heal_drops_untranscodable_variant(healthy_state, monkeypatch):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((32, 32))
+    digest = hashlib.sha256(jpg).hexdigest()
+    doc = {
+        "name": "odd.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": "odd.webp",
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+    store = FakeMinioUpload()
+    main.app.state.minio_client = store
+    monkeypatch.setattr(main.variants, "make_webp_variant", lambda body: None)
+
+    out = _upload_bytes(jpg, filename="other.jpg")
+    assert out["name"] == "odd.jpg"
+    stored = main.app.state.db.images.docs[0]
+    assert stored["variant"] is None
+    assert stored["bytes_saved"] == 0
+    # Old variant file removed; no unreferenced leftovers.
+    assert "odd.webp" not in store.buckets.get("newbucket", {})
+    assert set(store.buckets.get("newbucket", {})) == {"odd.jpg"}
+
+
+def test_upload_heals_missing_variant_only(healthy_state):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((48, 48))
+    digest = hashlib.sha256(jpg).hexdigest()
+    doc = {
+        "name": "canon.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": "canon.webp",
+        "likes": 2,
+        "liked_by": ["carol"],
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+
+    puts = []
+
+    class CountingMinio(FakeMinioUpload):
+        def put_object(self, bucket, name, data, length, content_type=None):
+            puts.append(name)
+            return super().put_object(bucket, name, data, length, content_type)
+
+    store = CountingMinio()
+    store.buckets.setdefault("newbucket", {})["canon.jpg"] = jpg
+    main.app.state.minio_client = store
+
+    out = _upload_bytes(jpg, filename="other-name.jpg")
+    assert out["name"] == "canon.jpg"
+    # Original was already verified present: not re-uploaded.
+    assert puts == ["canon.webp"]
+    stored = main.app.state.db.images.docs[0]
+    assert stored["variant"] == "canon.webp"
+    assert stored["liked_by"] == ["carol"]
+    assert stored["likes"] == 2
+
+
+def test_upload_heal_drops_stale_variant(healthy_state, monkeypatch):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((32, 32))
+    digest = hashlib.sha256(jpg).hexdigest()
+    monkeypatch.setattr(main.variants, "make_webp_variant", lambda body: None)
+    doc = {
+        "name": "odd.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": "odd.webp",
+        "likes": 1,
+        "liked_by": ["dave"],
+        "bytes_saved": 100,
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+    store = FakeMinioUpload()
+    # Only the stale variant file survived; the original is gone.
+    store.buckets.setdefault("newbucket", {})["odd.webp"] = b"stale-variant-bytes"
+    main.app.state.minio_client = store
+
+    out = _upload_bytes(jpg, filename="other.jpg")
+    assert out["name"] == "odd.jpg"
+    stored = main.app.state.db.images.docs[0]
+    assert stored["variant"] is None
+    assert stored["bytes_saved"] == 0
+    assert "odd.webp" not in store.buckets["newbucket"]
+    assert store.buckets["newbucket"]["odd.jpg"] == jpg
+
+
+class StoringFakeS3(FakeS3):
+    """S3 double that actually stores bytes (head/put/delete)."""
+
+    def __init__(self, files=None):
+        self.files = dict(files or {})
+
+    def head_object(self, Bucket, Key):
+        if Key not in self.files:
+            raise FakeS3Error("NoSuchKey")
+        return {}
+
+    def put_object(self, Bucket, Key, Body, ContentType=None):
+        self.files[Key] = Body
+        return {}
+
+    def delete_object(self, Bucket, Key):
+        self.files.pop(Key, None)
+        return {}
+
+
+def test_upload_heal_drops_s3_stale_variant(healthy_state, monkeypatch):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((32, 32))
+    digest = hashlib.sha256(jpg).hexdigest()
+    monkeypatch.setattr(main.variants, "make_webp_variant", lambda body: None)
+    doc = {
+        "name": "odd.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": "odd.webp",
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+    store = FakeMinioUpload()
+    store.buckets.setdefault("newbucket", {})["odd.webp"] = b"stale-variant-bytes"
+    main.app.state.minio_client = store
+    main.app.state.s3_client = StoringFakeS3({"odd.webp": b"stale-variant-s3"})
+
+    out = _upload_bytes(jpg, filename="other.jpg")
+    assert out["name"] == "odd.jpg"
+    assert "odd.webp" not in store.buckets["newbucket"]
+    assert "odd.webp" not in main.app.state.s3_client.files
+
+
+def test_upload_heal_refreshes_s3_variant(healthy_state):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((48, 48))
+    digest = hashlib.sha256(jpg).hexdigest()
+    doc = {
+        "name": "canon.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": "canon.webp",
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+    store = FakeMinioUpload()
+    store.buckets.setdefault("newbucket", {})["canon.jpg"] = jpg
+    main.app.state.minio_client = store
+    main.app.state.s3_client = StoringFakeS3({"canon.webp": b"stale-s3-variant"})
+
+    out = _upload_bytes(jpg, filename="other-name.jpg")
+    assert out["name"] == "canon.jpg"
+    fresh = store.buckets["newbucket"]["canon.webp"]
+    assert main.app.state.s3_client.files["canon.webp"] == fresh
+    assert main.app.state.s3_client.files["canon.webp"] != b"stale-s3-variant"
+
+
+def test_upload_race_orphan_cleanup_retries_transient(healthy_state):
+    import hashlib
+
+    from pymongo.errors import DuplicateKeyError
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((32, 32))
+    digest = hashlib.sha256(jpg).hexdigest()
+    winner = {
+        "name": "winner.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+    }
+
+    class RaceCollection(FakeCollection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._finds = 0
+
+        def find_one(self, filt=None, proj=None):
+            self._finds += 1
+            if self._finds == 1:
+                return None
+            return dict(winner)
+
+        def insert_one(self, doc):
+            raise DuplicateKeyError("E11000 duplicate key")
+
+    class FlakyRemoveMinio(FakeMinioUpload):
+        def __init__(self):
+            super().__init__()
+            self.failures = 0
+
+        def remove_object(self, bucket, name):
+            if self.failures < 1:
+                self.failures += 1
+                raise RuntimeError("minio blip")
+            return super().remove_object(bucket, name)
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = RaceCollection([])
+    store = FlakyRemoveMinio()
+    main.app.state.minio_client = store
+
+    out = _upload_bytes(jpg)
+    assert out["name"] == "winner.jpg"
+    assert store.buckets.get("newbucket", {}) == {}
+
+
+def test_upload_race_orphan_persistent_failure_is_error(healthy_state, capsys):
+    import hashlib
+
+    from pymongo.errors import DuplicateKeyError
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((32, 32))
+    digest = hashlib.sha256(jpg).hexdigest()
+    winner = {
+        "name": "winner.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+    }
+
+    class RaceCollection(FakeCollection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._finds = 0
+
+        def find_one(self, filt=None, proj=None):
+            self._finds += 1
+            if self._finds == 1:
+                return None
+            return dict(winner)
+
+        def insert_one(self, doc):
+            raise DuplicateKeyError("E11000 duplicate key")
+
+    class DeadRemoveMinio(FakeMinioUpload):
+        def remove_object(self, bucket, name):
+            raise RuntimeError("minio down")
+
+    main.app.state.db = FakeDB([])
+    main.app.state.db.images = RaceCollection([])
+    main.app.state.minio_client = DeadRemoveMinio()
+
+    out = _upload_bytes(jpg)
+    assert out["name"] == "winner.jpg"
+    assert "ERROR" in capsys.readouterr().out
+
+
+def test_upload_regenerates_variant_for_variant_less_doc(healthy_state):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((64, 48))
+    digest = hashlib.sha256(jpg).hexdigest()
+    doc = {
+        "name": "canon.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": None,
+        "likes": 2,
+        "liked_by": ["carol"],
+        "views": 5,
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+    store = FakeMinioUpload()
+    store.buckets.setdefault("newbucket", {})["canon.jpg"] = jpg
+    main.app.state.minio_client = store
+
+    out = _upload_bytes(jpg, filename="other-name.jpg")
+    assert out["name"] == "canon.jpg"
+    stored = main.app.state.db.images.docs[0]
+    # Engagement untouched, variant regenerated in place.
+    assert stored["likes"] == 2
+    assert stored["liked_by"] == ["carol"]
+    assert stored["views"] == 5
+    assert stored["variant"] == "canon.webp"
+    assert stored["variant_bytes"] > 0
+    assert len(store.buckets["newbucket"]["canon.webp"]) == stored["variant_bytes"]
+    assert "canon.jpg" in store.buckets["newbucket"]
+
+
+def test_upload_regen_refreshes_stale_s3_variant(healthy_state):
+    import hashlib
+
+    from test_variants import photo_jpeg
+
+    jpg = photo_jpeg((64, 48))
+    digest = hashlib.sha256(jpg).hexdigest()
+    doc = {
+        "name": "canon.jpg",
+        "createdAt": "2026-01-01T00:00:00",
+        "original_sha256": digest,
+        "variant": None,
+    }
+    main.app.state.db = FakeDB([dict(doc)])
+    store = FakeMinioUpload()
+    store.buckets.setdefault("newbucket", {})["canon.jpg"] = jpg
+    main.app.state.minio_client = store
+    main.app.state.s3_client = StoringFakeS3({"canon.webp": b"stale-variant"})
+
+    out = _upload_bytes(jpg, filename="other-name.jpg")
+    assert out["name"] == "canon.jpg"
+    fresh = store.buckets["newbucket"]["canon.webp"]
+    assert main.app.state.s3_client.files["canon.webp"] == fresh
+    assert fresh != b"stale-variant"

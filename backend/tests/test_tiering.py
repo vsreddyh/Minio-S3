@@ -64,6 +64,15 @@ class FakeMinioStore:
             else ("image/webp" if name.endswith(".webp") else "image/png")
         )
 
+    def put_object(self, bucket, name, data, length, content_type=None):
+        raw = data.read() if hasattr(data, "read") else data
+        self._b(bucket)[name] = raw
+        self.content_types[(bucket, name)] = (
+            content_type
+            if content_type is not None
+            else ("image/webp" if name.endswith(".webp") else "image/png")
+        )
+
     def stat_object(self, bucket, name):
         if name not in self._b(bucket):
             raise S3Error("NoSuchKey", "missing", "", "", "", None)
@@ -78,6 +87,10 @@ class FakeMinioStore:
             self._b(bucket)[name],
             self.content_types.get((bucket, name), "image/png"),
         )
+
+    def remove_object(self, bucket, name):
+        self._b(bucket).pop(name, None)
+        self.content_types.pop((bucket, name), None)
 
 
 class FakeS3Store:
@@ -97,6 +110,11 @@ class FakeS3Store:
         self.buckets.setdefault(Bucket, {})[Key] = Body
         self.content_types[(Bucket, Key)] = ContentType
         return {}
+
+    def get_object(self, Bucket, Key):
+        if Key not in self.buckets.get(Bucket, {}):
+            raise FakeS3Error("NoSuchKey")
+        return {"Body": FakeMinioObj(self.buckets[Bucket][Key])}
 
     def delete_object(self, Bucket, Key):
         self.buckets.get(Bucket, {}).pop(Key, None)
@@ -136,6 +154,13 @@ class FakeImages:
                             doc[k] = int(doc.get(k, 0) or 0) + v
                 return SimpleNamespace(matched_count=1)
         return SimpleNamespace(matched_count=0)
+
+    def delete_one(self, filt):
+        for i, doc in enumerate(self.docs):
+            if all(doc.get(k) == v for k, v in (filt or {}).items()):
+                del self.docs[i]
+                return SimpleNamespace(deleted_count=1)
+        return SimpleNamespace(deleted_count=0)
 
 
 class FakeDB:
@@ -599,3 +624,1026 @@ def test_creds_but_no_client_skips_as_unknown(monkeypatch):
     assert stats["skipped"] == 1
     assert stats["errors"] == 0
     assert db.images.docs[0]["tier"] == "cold"
+
+
+def test_backfill_hashes_missing_docs():
+    import hashlib
+
+    from app import sha256_backfill
+
+    docs = [
+        {"name": "new.png", "createdAt": "2026-01-01T00:00:00"},
+        {
+            "name": "done.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": "preset",
+        },
+        {"name": "gone.png", "createdAt": "2026-01-01T00:00:00"},
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "new.png", b"bytes-here")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb")
+
+    assert stats == {
+        "scanned": 3,
+        "hashed": 1,
+        "already": 1,
+        "missing_objects": 1,
+        "merged": 0,
+        "pruned": 0,
+        "skipped": 0,
+        "errors": 0,
+    }
+    assert db.images.docs[0]["original_sha256"] == hashlib.sha256(b"bytes-here").hexdigest()
+    assert "original_sha256" not in db.images.docs[2]
+
+
+def test_backfill_merges_duplicate_bytes():
+    from app import sha256_backfill
+
+    docs = [
+        {
+            "name": "keep.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "likes": 2,
+            "liked_by": ["a", "b"],
+            "views": 3,
+        },
+        {
+            "name": "dup.png",
+            "createdAt": "2026-01-02T00:00:00",
+            "likes": 1,
+            "liked_by": ["b", "c"],
+            "views": 4,
+            "variant": "dup.webp",
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "keep.png", b"same-bytes")
+    minio.put_bytes("mb", "keep.webp", b"same-variant")
+    minio.put_bytes("mb", "dup.png", b"same-bytes")
+    minio.put_bytes("mb", "dup.webp", b"same-variant")
+    s3 = FakeS3Store()
+    s3.put_bytes("sb", "dup.png", b"same-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb")
+
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    assert [d["name"] for d in db.images.docs] == ["keep.png"]
+    keeper = db.images.docs[0]
+    assert keeper["likes"] == 3
+    assert keeper["liked_by"] == ["a", "b", "c"]
+    assert keeper["views"] == 7
+    assert "dup.png" not in minio.buckets["mb"]
+    assert "dup.webp" not in minio.buckets["mb"]
+    assert "dup.png" not in s3.buckets.get("sb", {})
+    assert "keep.png" in minio.buckets["mb"]
+
+
+def test_backfill_merge_survives_missing_s3(monkeypatch):
+    from app import sha256_backfill
+
+    docs = [
+        {"name": "keep.png", "createdAt": "2026-01-01T00:00:00"},
+        {"name": "dup.png", "createdAt": "2026-01-02T00:00:00"},
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "keep.png", b"same-bytes")
+    minio.put_bytes("mb", "dup.png", b"same-bytes")
+    s3 = FakeS3Store()  # no copies anywhere
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb")
+
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    assert [d["name"] for d in db.images.docs] == ["keep.png"]
+
+
+def test_backfill_merges_already_hashed_duplicates():
+    import hashlib
+
+    from app import sha256_backfill
+
+    digest = hashlib.sha256(b"img").hexdigest()
+    docs = [
+        {
+            "name": "keep.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": digest,
+            "likes": 1,
+            "liked_by": ["x"],
+            "views": 2,
+        },
+        {
+            "name": "dup.png",
+            "createdAt": "2026-01-02T00:00:00",
+            "original_sha256": digest,
+            "likes": 1,
+            "liked_by": ["y"],
+            "views": 3,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "keep.png", b"img")
+    minio.put_bytes("mb", "dup.png", b"img")
+    s3 = FakeS3Store()
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb")
+
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    assert [d["name"] for d in db.images.docs] == ["keep.png"]
+    keeper = db.images.docs[0]
+    assert keeper["likes"] == 2
+    assert keeper["liked_by"] == ["x", "y"]
+    assert keeper["views"] == 5
+    assert "dup.png" not in minio.buckets["mb"]
+
+
+def test_backfill_merge_uses_canonical_voter_math():
+    from app import sha256_backfill
+
+    docs = [
+        {
+            "name": "keep.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "likes": 99,
+            "liked_by": "alice",
+            "views": "oops",
+        },
+        {
+            "name": "dup.png",
+            "createdAt": "2026-01-02T00:00:00",
+            "likes": 1,
+            "liked_by": [" alice ", "", None, 7, "bob"],
+            "views": 4,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "keep.png", b"same-bytes")
+    minio.put_bytes("mb", "dup.png", b"same-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", FakeS3Store(), "sb")
+
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    assert [d["name"] for d in db.images.docs] == ["keep.png"]
+    keeper = db.images.docs[0]
+    # Non-list liked_by coerces to []; padded/empty/non-string dropped.
+    assert keeper["liked_by"] == ["alice", "bob"]
+    assert keeper["likes"] == 2
+    # Wrong-typed views count as 0, matching GET /images.
+    assert keeper["views"] == 4
+
+
+def test_backfill_prune_missing_drops_dead_docs():
+    from app import sha256_backfill
+
+    docs = [
+        {"name": "live.png", "createdAt": "2026-01-01T00:00:00"},
+        {"name": "ghost.png", "createdAt": "2026-01-01T00:00:00"},
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "live.png", b"img-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(
+        db, minio, "mb", FakeS3Store(), "sb", prune_missing=True
+    )
+
+    assert stats["hashed"] == 1
+    assert stats["missing_objects"] == 0
+    assert stats["pruned"] == 1
+    assert stats["errors"] == 0
+    assert [d["name"] for d in db.images.docs] == ["live.png"]
+
+
+def test_backfill_without_prune_keeps_dead_docs():
+    from app import sha256_backfill
+
+    docs = [{"name": "ghost.png", "createdAt": "2026-01-01T00:00:00"}]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb")
+
+    assert stats["missing_objects"] == 1
+    assert stats["pruned"] == 0
+    assert len(db.images.docs) == 1
+
+
+def test_backfill_hashes_s3_only_doc():
+    import hashlib
+
+    from app import sha256_backfill
+
+    docs = [{"name": "s3only.png", "createdAt": "2026-01-01T00:00:00"}]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    s3 = FakeS3Store()
+    s3.put_bytes("sb", "s3only.png", b"img-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb", prune_missing=True)
+
+    # S3-only copies are hashed from S3 (kept, never pruned) so their docs
+    # converge like any other instead of lingering hashless.
+    assert stats["hashed"] == 1
+    assert stats["pruned"] == 0
+    assert stats["errors"] == 0
+    assert len(db.images.docs) == 1
+    assert db.images.docs[0]["original_sha256"] == hashlib.sha256(b"img-bytes").hexdigest()
+
+
+def test_backfill_converges_s3_only_duplicate():
+    import hashlib
+
+    from app import sha256_backfill
+
+    payload = b"shared-s3-bytes"
+    digest = hashlib.sha256(payload).hexdigest()
+    docs = [
+        {"name": "a.png", "createdAt": "2026-01-01T00:00:00"},
+        {"name": "b.png", "createdAt": "2026-01-02T00:00:00"},
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    s3 = FakeS3Store()
+    s3.put_bytes("sb", "a.png", payload)
+    minio.put_bytes("mb", "b.png", payload)
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb")
+
+    assert stats["hashed"] == 1
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    assert [doc["name"] for doc in db.images.docs] == ["a.png"]
+    assert db.images.docs[0]["original_sha256"] == digest
+
+
+def test_backfill_unknown_s3_keeps_doc():
+    from app import sha256_backfill
+
+    class FlakyS3(FakeS3Store):
+        def head_object(self, Bucket, Key):
+            raise RuntimeError("timeout")
+
+        def get_object(self, Bucket, Key):
+            raise RuntimeError("timeout")
+
+    docs = [{"name": "maybe.png", "createdAt": "2026-01-01T00:00:00"}]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", FlakyS3(), "sb", prune_missing=True)
+
+    assert stats["skipped"] == 1
+    assert stats["missing_objects"] == 0
+    assert stats["pruned"] == 0
+    assert stats["errors"] == 0
+    assert len(db.images.docs) == 1
+
+
+def test_backfill_hot_tier_no_creds_skips_merge():
+    from app import sha256_backfill
+
+    docs = [
+        {"name": "keep.png", "createdAt": "2026-01-01T00:00:00", "tier": "hot", "original_sha256": "abc"},
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "keep.png", b"img-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", None, None)
+
+    assert stats["merged"] == 0
+    assert stats["errors"] == 0
+    assert len(db.images.docs) == 1
+
+
+def test_backfill_prune_removes_variant_too():
+    from app import sha256_backfill
+
+    docs = [
+        {
+            "name": "gone.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "variant": "gone.webp",
+        }
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "gone.webp", b"stale-variant")
+    s3 = FakeS3Store()
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb", prune_missing=True)
+
+    assert stats["pruned"] == 1
+    assert stats["errors"] == 0
+    assert db.images.docs == []
+    assert "gone.webp" not in minio.buckets.get("mb", {})
+
+
+def test_backfill_merge_skips_hot_tier_without_creds(monkeypatch):
+    import os
+    from app import sha256_backfill
+
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    docs = [
+        {"name": "keep.png", "createdAt": "2026-01-01T00:00:00"},
+        {
+            "name": "dup.png",
+            "createdAt": "2026-01-02T00:00:00",
+            "tier": "hot",
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "keep.png", b"same-bytes")
+    minio.put_bytes("mb", "dup.png", b"same-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", None, None)
+
+    assert stats["merged"] == 0
+    assert stats["skipped"] == 1
+    assert stats["errors"] == 0
+    assert len(db.images.docs) == 2
+
+
+def test_backfill_merge_skips_cold_tier_without_creds():
+    # Stale S3 copies from a credentialed period survive with a cold tier,
+    # so a cold tier without creds must not merge either (would orphan
+    # the duplicate's S3 copies with no doc left to revisit).
+    from app import sha256_backfill
+
+    docs = [
+        {"name": "keep.png", "createdAt": "2026-01-01T00:00:00", "tier": "cold"},
+        {"name": "dup.png", "createdAt": "2026-01-02T00:00:00", "tier": "cold"},
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "keep.png", b"same-bytes")
+    minio.put_bytes("mb", "dup.png", b"same-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", None, None)
+
+    assert stats["merged"] == 0
+    assert stats["skipped"] == 1
+    assert stats["errors"] == 0
+    assert len(db.images.docs) == 2
+
+
+def test_backfill_prune_needs_s3_client():
+    # A hashless cold doc without an S3 client is kept even with
+    # --prune-missing: it may still be S3-servable from an earlier
+    # credentialed period.
+    from app import sha256_backfill
+
+    docs = [{"name": "ghost.png", "createdAt": "2026-01-01T00:00:00", "tier": "cold"}]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+
+    stats = sha256_backfill.backfill_missing_hashes(
+        db, minio, "mb", None, None, prune_missing=True
+    )
+
+    assert stats["pruned"] == 0
+    assert stats["skipped"] == 1
+    assert stats["missing_objects"] == 0
+    assert stats["errors"] == 0
+    assert len(db.images.docs) == 1
+
+
+def test_backfill_merge_uses_canonical_voters():
+    from app import sha256_backfill
+
+    docs = [
+        {
+            "name": "keep.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "liked_by": "alice",
+            "views": "oops",
+        },
+        {
+            "name": "dup.png",
+            "createdAt": "2026-01-02T00:00:00",
+            "liked_by": [" alice ", 123, None, "bob", "alice"],
+            "views": 4,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "keep.png", b"same-bytes")
+    minio.put_bytes("mb", "dup.png", b"same-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", FakeS3Store(), "sb")
+
+    assert stats["merged"] == 1
+    keeper = db.images.docs[0]
+    assert keeper["liked_by"] == ["alice", "bob"]
+    assert keeper["likes"] == 2
+    assert keeper["views"] == 4
+
+
+def test_backfill_prune_cleans_s3_variant_too():
+    from app import sha256_backfill
+
+    docs = [
+        {
+            "name": "gone.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "variant": "gone.webp",
+        }
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "gone.webp", b"stale-variant")
+    s3 = FakeS3Store()
+    s3.put_bytes("sb", "gone.webp", b"stale-variant-s3")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb", prune_missing=True)
+
+    assert stats["pruned"] == 1
+    assert stats["errors"] == 0
+    assert db.images.docs == []
+    assert "gone.webp" not in minio.buckets.get("mb", {})
+    assert "gone.webp" not in s3.buckets.get("sb", {})
+
+
+def test_backfill_prune_keeps_doc_on_unknown_s3_variant():
+    from app import sha256_backfill
+
+    class FlakyVariantS3(FakeS3Store):
+        def head_object(self, Bucket, Key):
+            if Key == "gone.webp":
+                raise RuntimeError("timeout")
+            raise FakeS3Error("NoSuchKey")
+
+    docs = [
+        {
+            "name": "gone.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "variant": "gone.webp",
+        }
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "gone.webp", b"stale-variant")
+
+    stats = sha256_backfill.backfill_missing_hashes(
+        db, minio, "mb", FlakyVariantS3(), "sb", prune_missing=True
+    )
+
+    assert stats["pruned"] == 0
+    assert stats["skipped"] == 1
+    assert stats["missing_objects"] == 0
+    assert len(db.images.docs) == 1
+
+
+def test_backfill_merge_keeps_earliest_created_regardless_of_order():
+    from app import sha256_backfill
+
+    docs = [
+        {
+            "name": "later.png",
+            "createdAt": "2026-01-05T00:00:00",
+            "likes": 1,
+            "liked_by": ["z"],
+            "views": 1,
+        },
+        {
+            "name": "earlier.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "likes": 2,
+            "liked_by": ["a", "b"],
+            "views": 3,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "later.png", b"same-bytes")
+    minio.put_bytes("mb", "earlier.png", b"same-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", FakeS3Store(), "sb")
+
+    assert stats["merged"] == 1
+    assert [d["name"] for d in db.images.docs] == ["earlier.png"]
+    keeper = db.images.docs[0]
+    assert keeper["likes"] == 3
+    assert keeper["views"] == 4
+
+
+def test_backfill_merge_folds_recency_and_placement():
+    from app import sha256_backfill
+
+    docs = [
+        {
+            "name": "old.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "last_viewed_at": "2026-01-02T00:00:00",
+            "score": 5.0,
+            "tier": "cold",
+            "likes": 1,
+            "liked_by": ["a"],
+            "views": 1,
+        },
+        {
+            "name": "new.png",
+            "createdAt": "2026-01-09T00:00:00",
+            "last_viewed_at": "2026-01-10T00:00:00",
+            "score": 42.0,
+            "tier": "hot",
+            "likes": 1,
+            "liked_by": ["b"],
+            "views": 2,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "old.png", b"same-bytes")
+    minio.put_bytes("mb", "new.png", b"same-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", FakeS3Store(), "sb")
+
+    assert stats["merged"] == 1
+    assert [d["name"] for d in db.images.docs] == ["old.png"]
+    keeper = db.images.docs[0]
+    assert keeper["createdAt"] == "2026-01-01T00:00:00"
+    assert keeper["last_viewed_at"] == "2026-01-10T00:00:00"
+    assert keeper["score"] == 42.0
+    assert keeper["tier"] == "hot"
+    assert keeper["views"] == 3
+
+
+def test_backfill_merge_dead_keeper_yields_to_live_duplicate():
+    import hashlib
+
+    from app import sha256_backfill
+
+    digest = hashlib.sha256(b"sole-surviving-bytes").hexdigest()
+    docs = [
+        {
+            "name": "old.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": digest,
+            "likes": 1,
+            "liked_by": ["a"],
+            "views": 1,
+        },
+        {
+            "name": "new.png",
+            "createdAt": "2026-01-09T00:00:00",
+            "original_sha256": digest,
+            "likes": 2,
+            "liked_by": ["b", "c"],
+            "views": 4,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    # Keeper's object deleted out-of-band; only the duplicate survives.
+    minio.put_bytes("mb", "new.png", b"sole-surviving-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(
+        db, minio, "mb", FakeS3Store(), "sb"
+    )
+
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    # Live duplicate becomes the keeper; its bytes are untouched.
+    assert [d["name"] for d in db.images.docs] == ["new.png"]
+    keeper = db.images.docs[0]
+    assert keeper["likes"] == 3
+    assert keeper["views"] == 5
+    assert minio.buckets["mb"]["new.png"] == b"sole-surviving-bytes"
+
+
+def test_backfill_merge_both_dead_converges_docs():
+    import hashlib
+
+    from app import sha256_backfill
+
+    digest = hashlib.sha256(b"gone-bytes").hexdigest()
+    docs = [
+        {
+            "name": "old.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": digest,
+            "views": 1,
+        },
+        {
+            "name": "new.png",
+            "createdAt": "2026-01-09T00:00:00",
+            "original_sha256": digest,
+            "views": 2,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+
+    stats = sha256_backfill.backfill_missing_hashes(
+        db, minio, "mb", FakeS3Store(), "sb"
+    )
+
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    assert [d["name"] for d in db.images.docs] == ["old.png"]
+    assert db.images.docs[0]["views"] == 3
+
+
+def test_backfill_merge_unknown_liveness_skips():
+    from app import sha256_backfill
+
+    class OutageMinio(FakeMinioStore):
+        def stat_object(self, bucket, name):
+            raise RuntimeError("minio timeout")
+
+        def get_object(self, bucket, name):
+            raise RuntimeError("minio timeout")
+
+    digest = "deadbeef"
+    docs = [
+        {
+            "name": "old.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": digest,
+        },
+        {
+            "name": "new.png",
+            "createdAt": "2026-01-09T00:00:00",
+            "original_sha256": digest,
+        },
+    ]
+    db = FakeDB(docs)
+
+    stats = sha256_backfill.backfill_missing_hashes(
+        db, OutageMinio(), "mb", FakeS3Store(), "sb"
+    )
+
+    assert stats["merged"] == 0
+    assert stats["skipped"] == 1
+    assert stats["errors"] == 0
+    assert len(db.images.docs) == 2
+
+
+def test_backfill_default_run_leaves_variant_alone():
+    # Non-prune runs are non-destructive: variant bytes stay referenced by
+    # the kept doc, so neither MinIO nor S3 copies may be touched.
+    from app import sha256_backfill
+
+    docs = [
+        {
+            "name": "gone.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "variant": "gone.webp",
+        }
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "gone.webp", b"variant-bytes")
+    s3 = FakeS3Store()
+    s3.put_bytes("sb", "gone.webp", b"variant-bytes-s3")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb")
+
+    assert stats["pruned"] == 0
+    assert stats["missing_objects"] == 1
+    assert stats["errors"] == 0
+    assert minio.buckets["mb"]["gone.webp"] == b"variant-bytes"
+    assert s3.buckets["sb"]["gone.webp"] == b"variant-bytes-s3"
+    assert db.images.docs[0]["variant"] == "gone.webp"
+
+
+def test_backfill_merge_rejects_mismatched_bytes():
+    # Same stored digest but different real bytes (hand-edit/restore):
+    # no merge, no deletes; labels are fixed and one error is counted.
+    import hashlib
+
+    from app import sha256_backfill
+
+    claimed = "f" * 64
+    docs = [
+        {
+            "name": "a.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": claimed,
+            "views": 1,
+        },
+        {
+            "name": "b.png",
+            "createdAt": "2026-01-02T00:00:00",
+            "original_sha256": claimed,
+            "views": 2,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "a.png", b"bytes-A")
+    minio.put_bytes("mb", "b.png", b"bytes-B")
+
+    stats = sha256_backfill.backfill_missing_hashes(
+        db, minio, "mb", FakeS3Store(), "sb"
+    )
+
+    assert stats["merged"] == 0
+    assert stats["errors"] == 1
+    assert len(db.images.docs) == 2
+    assert minio.buckets["mb"]["a.png"] == b"bytes-A"
+    assert minio.buckets["mb"]["b.png"] == b"bytes-B"
+    assert db.images.docs[0]["original_sha256"] == hashlib.sha256(b"bytes-A").hexdigest()
+    assert db.images.docs[1]["original_sha256"] == hashlib.sha256(b"bytes-B").hexdigest()
+
+
+def test_backfill_merge_shared_wrong_hash_converges_next_run():
+    # Identical bytes under a wrong shared label: first run fixes both
+    # labels without merging; the second run converges them.
+    import hashlib
+
+    from app import sha256_backfill
+
+    docs = [
+        {
+            "name": "a.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": "0" * 64,
+            "views": 1,
+        },
+        {
+            "name": "b.png",
+            "createdAt": "2026-01-02T00:00:00",
+            "original_sha256": "0" * 64,
+            "views": 2,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "a.png", b"same-actual")
+    minio.put_bytes("mb", "b.png", b"same-actual")
+    actual = hashlib.sha256(b"same-actual").hexdigest()
+
+    first = sha256_backfill.backfill_missing_hashes(
+        db, minio, "mb", FakeS3Store(), "sb"
+    )
+    assert first["merged"] == 0
+    assert first["errors"] == 1
+    assert len(db.images.docs) == 2
+    assert all(doc["original_sha256"] == actual for doc in db.images.docs)
+
+    second = sha256_backfill.backfill_missing_hashes(
+        db, minio, "mb", FakeS3Store(), "sb"
+    )
+    assert second["merged"] == 1
+    assert second["errors"] == 0
+    assert [doc["name"] for doc in db.images.docs] == ["a.png"]
+    assert db.images.docs[0]["views"] == 3
+
+
+def test_backfill_merge_reads_keeper_via_s3_fallback():
+    # Keeper missing from MinIO but present in S3 with verified bytes:
+    # merges keeper-side instead of yielding to the duplicate.
+    import hashlib
+
+    from app import sha256_backfill
+
+    payload = b"s3-backed-bytes"
+    digest = hashlib.sha256(payload).hexdigest()
+    docs = [
+        {
+            "name": "old.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": digest,
+            "views": 1,
+        },
+        {
+            "name": "new.png",
+            "createdAt": "2026-01-09T00:00:00",
+            "original_sha256": digest,
+            "views": 2,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "new.png", payload)
+    s3 = FakeS3Store()
+    s3.put_bytes("sb", "old.png", payload)
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb")
+
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    assert [doc["name"] for doc in db.images.docs] == ["old.png"]
+    assert db.images.docs[0]["views"] == 3
+    assert "new.png" not in minio.buckets.get("mb", {})
+
+
+def test_backfill_main_exit_codes(monkeypatch):
+    from app import sha256_backfill
+
+    # Converged: exit 0.
+    monkeypatch.setattr(
+        sha256_backfill, "build_clients", lambda: (FakeDB([]), FakeMinioStore(), FakeS3Store())
+    )
+    assert sha256_backfill.main([]) == 0
+
+    # Deferred duplicates without S3: exit 2 re-run gate.
+    docs = [
+        {"name": "a.png", "createdAt": "2026-01-01T00:00:00"},
+        {"name": "b.png", "createdAt": "2026-01-02T00:00:00"},
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("newbucket", "a.png", b"same")
+    minio.put_bytes("newbucket", "b.png", b"same")
+    monkeypatch.setattr(
+        sha256_backfill, "build_clients", lambda: (db, minio, None)
+    )
+    assert sha256_backfill.main([]) == 2
+
+    # Unreachable services: exit 1.
+    def boom():
+        raise RuntimeError("mongo down")
+
+    monkeypatch.setattr(sha256_backfill, "build_clients", boom)
+    assert sha256_backfill.main([]) == 1
+
+
+def test_backfill_ghost_keeper_cleans_orphaned_objects(monkeypatch):
+    import hashlib
+
+    from app import sha256_backfill
+
+    payload = b"ghost-bytes"
+    digest = hashlib.sha256(payload).hexdigest()
+    docs = [
+        {
+            "name": "old.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": digest,
+        },
+        {
+            "name": "new.png",
+            "createdAt": "2026-01-09T00:00:00",
+            "original_sha256": digest,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "old.png", payload)
+    minio.put_bytes("mb", "old.webp", b"ghost-variant")
+    minio.put_bytes("mb", "new.png", payload)
+    s3 = FakeS3Store()
+    s3.put_bytes("sb", "old.png", payload)
+    s3.put_bytes("sb", "old.webp", b"ghost-variant")
+
+    # The recorded keeper doc vanished out-of-band mid-run.
+    real_find_one = db.images.find_one
+
+    def hide_ghost(filt=None, proj=None):
+        if (filt or {}).get("name") == "old.png":
+            return None
+        return real_find_one(filt, proj)
+
+    monkeypatch.setattr(db.images, "find_one", hide_ghost)
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb")
+
+    assert stats["errors"] == 0
+    # Ghost objects are gone from both stores; nothing leaks.
+    assert "old.png" not in minio.buckets.get("mb", {})
+    assert "old.webp" not in minio.buckets.get("mb", {})
+    assert "old.png" not in s3.buckets.get("sb", {})
+    assert "old.webp" not in s3.buckets.get("sb", {})
+    assert minio.buckets["mb"]["new.png"] == payload
+
+
+def test_backfill_ghost_cleanup_failure_stays_dirty():
+    from app import sha256_backfill
+
+    class OutageBoth(FakeMinioStore):
+        def stat_object(self, bucket, name):
+            raise RuntimeError("minio timeout")
+
+        def get_object(self, bucket, name):
+            raise RuntimeError("minio timeout")
+
+    docs = [
+        {
+            "name": "old.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": "0" * 64,
+        },
+        {
+            "name": "new.png",
+            "createdAt": "2026-01-09T00:00:00",
+            "original_sha256": "0" * 64,
+        },
+    ]
+    db = FakeDB([dict(d) for d in docs])
+
+    real_find_one = db.images.find_one
+
+    def hide_ghost(filt=None, proj=None):
+        # Pretend an earlier-seen keeper doc vanished.
+        return None
+
+    db.images.find_one = hide_ghost
+    try:
+        stats = sha256_backfill.backfill_missing_hashes(
+            db, OutageBoth(), "mb", FakeS3Store(), "sb"
+        )
+    finally:
+        db.images.find_one = real_find_one
+
+    # Unverifiable deletes count errors — no clean report over a leak.
+    assert stats["errors"] >= 1
+    assert stats["merged"] == 0
+
+
+def test_backfill_merge_adopts_variant_for_variant_less_keeper():
+    import hashlib
+
+    from app import sha256_backfill
+
+    payload = b"same-photo-bytes"
+    digest = hashlib.sha256(payload).hexdigest()
+    docs = [
+        {
+            "name": "old.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": digest,
+            "views": 1,
+        },
+        {
+            "name": "new.png",
+            "createdAt": "2026-01-09T00:00:00",
+            "original_sha256": digest,
+            "variant": "new.webp",
+            "variant_bytes": 9,
+            "original_bytes": len(payload),
+            "bytes_saved": max(len(payload) - 9, 0),
+            "views": 2,
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "old.png", payload)
+    minio.put_bytes("mb", "new.png", payload)
+    minio.put_bytes("mb", "new.webp", b"variant!!")
+    s3 = FakeS3Store()
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb")
+
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    keeper = db.images.docs[0]
+    assert keeper["name"] == "old.png"
+    assert keeper["variant"] == "old.webp"
+    assert keeper["variant_bytes"] == 9
+    assert keeper["views"] == 3
+    # Adopted bytes preserved under the keeper's name; loser gone.
+    assert minio.buckets["mb"]["old.webp"] == b"variant!!"
+    assert "new.png" not in minio.buckets.get("mb", {})
+    assert "new.webp" not in minio.buckets.get("mb", {})
+
+
+def test_backfill_merge_variant_less_keeper_without_variant_bytes():
+    import hashlib
+
+    from app import sha256_backfill
+
+    payload = b"same-photo-bytes"
+    digest = hashlib.sha256(payload).hexdigest()
+    docs = [
+        {
+            "name": "old.png",
+            "createdAt": "2026-01-01T00:00:00",
+            "original_sha256": digest,
+        },
+        {
+            "name": "new.png",
+            "createdAt": "2026-01-09T00:00:00",
+            "original_sha256": digest,
+            "variant": "new.webp",
+        },
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "old.png", payload)
+    minio.put_bytes("mb", "new.png", payload)
+    # Loser claims a variant whose bytes are already gone: nothing to
+    # adopt, merge still converges, keeper stays variant-less.
+    s3 = FakeS3Store()
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", s3, "sb")
+
+    assert stats["merged"] == 1
+    assert stats["errors"] == 0
+    assert db.images.docs[0]["name"] == "old.png"
+    assert db.images.docs[0].get("variant") is None
