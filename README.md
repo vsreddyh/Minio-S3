@@ -49,6 +49,11 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   (`LIKE_RATE_LIMIT` / `LIKE_RATE_WINDOW_S`); repeat no-ops are free. The
   limiter is Redis-backed: while Redis is down a per-process fallback applies
   and the effective limit multiplies by worker count (degraded mode only).
+- Gallery (`frontend/src/components/MasonryGrid.jsx`): heart button on each
+  card with live count — optimistic increment, rollback on API error, liked
+  state in `localStorage` per viewer (until sign-in, #14). Sort toggle:
+  Recent (fetch order) vs Top (likes desc, views break ties). All calls use
+  the build-time `VITE_API_BASE_URL`, so tunnel URLs work unmodified.
 - `GET /health` pings all four backing services. Overall status is `degraded`
   (HTTP 503) whenever any service reports `error`; when every service is
   `healthy`/`unavailable`, Mongo decides between `healthy` and `degraded`.
