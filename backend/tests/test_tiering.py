@@ -640,6 +640,7 @@ def test_backfill_hashes_missing_docs():
         "merged": 0,
         "pruned": 0,
         "s3_only": 0,
+        "skipped": 0,
         "errors": 0,
     }
     assert db.images.docs[0]["original_sha256"] == hashlib.sha256(b"bytes-here").hexdigest()
@@ -774,7 +775,7 @@ def test_backfill_merge_uses_canonical_voter_math():
     minio.put_bytes("mb", "keep.png", b"same-bytes")
     minio.put_bytes("mb", "dup.png", b"same-bytes")
 
-    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb")
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", FakeS3Store(), "sb")
 
     assert stats["merged"] == 1
     assert stats["errors"] == 0
@@ -799,7 +800,7 @@ def test_backfill_prune_missing_drops_dead_docs():
     minio.put_bytes("mb", "live.png", b"img-bytes")
 
     stats = sha256_backfill.backfill_missing_hashes(
-        db, minio, "mb", prune_missing=True
+        db, minio, "mb", FakeS3Store(), "sb", prune_missing=True
     )
 
     assert stats["hashed"] == 1
@@ -922,8 +923,52 @@ def test_backfill_merge_skips_hot_tier_without_creds(monkeypatch):
     stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", None, None)
 
     assert stats["merged"] == 0
-    assert stats["errors"] == 1
+    assert stats["skipped"] == 1
+    assert stats["errors"] == 0
     assert len(db.images.docs) == 2
+
+
+def test_backfill_merge_skips_cold_tier_without_creds():
+    # Stale S3 copies from a credentialed period survive with a cold tier,
+    # so a cold tier without creds must not merge either (would orphan
+    # the duplicate's S3 copies with no doc left to revisit).
+    from app import sha256_backfill
+
+    docs = [
+        {"name": "keep.png", "createdAt": "2026-01-01T00:00:00", "tier": "cold"},
+        {"name": "dup.png", "createdAt": "2026-01-02T00:00:00", "tier": "cold"},
+    ]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+    minio.put_bytes("mb", "keep.png", b"same-bytes")
+    minio.put_bytes("mb", "dup.png", b"same-bytes")
+
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", None, None)
+
+    assert stats["merged"] == 0
+    assert stats["skipped"] == 1
+    assert stats["errors"] == 0
+    assert len(db.images.docs) == 2
+
+
+def test_backfill_prune_needs_s3_client():
+    # A hashless cold doc without an S3 client is kept even with
+    # --prune-missing: it may still be S3-servable from an earlier
+    # credentialed period.
+    from app import sha256_backfill
+
+    docs = [{"name": "ghost.png", "createdAt": "2026-01-01T00:00:00", "tier": "cold"}]
+    db = FakeDB(docs)
+    minio = FakeMinioStore()
+
+    stats = sha256_backfill.backfill_missing_hashes(
+        db, minio, "mb", None, None, prune_missing=True
+    )
+
+    assert stats["pruned"] == 0
+    assert stats["missing_objects"] == 1
+    assert stats["errors"] == 0
+    assert len(db.images.docs) == 1
 
 
 def test_backfill_merge_uses_canonical_voters():
@@ -948,7 +993,7 @@ def test_backfill_merge_uses_canonical_voters():
     minio.put_bytes("mb", "keep.png", b"same-bytes")
     minio.put_bytes("mb", "dup.png", b"same-bytes")
 
-    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb")
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", FakeS3Store(), "sb")
 
     assert stats["merged"] == 1
     keeper = db.images.docs[0]
@@ -1035,7 +1080,7 @@ def test_backfill_merge_keeps_earliest_created_regardless_of_order():
     minio.put_bytes("mb", "later.png", b"same-bytes")
     minio.put_bytes("mb", "earlier.png", b"same-bytes")
 
-    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb")
+    stats = sha256_backfill.backfill_missing_hashes(db, minio, "mb", FakeS3Store(), "sb")
 
     assert stats["merged"] == 1
     assert [d["name"] for d in db.images.docs] == ["earlier.png"]
@@ -1185,5 +1230,6 @@ def test_backfill_merge_unknown_liveness_skips():
     )
 
     assert stats["merged"] == 0
-    assert stats["errors"] == 1
+    assert stats["skipped"] == 1
+    assert stats["errors"] == 0
     assert len(db.images.docs) == 2

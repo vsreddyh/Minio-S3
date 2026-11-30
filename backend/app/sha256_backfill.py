@@ -38,10 +38,6 @@ from app.main import _display_views, _voter_ids
 _MISSING_S3_CODES = ("NoSuchKey", "NoSuchBucket", "NoSuchObject", "NotFound", "404")
 
 
-def _s3_configured() -> bool:
-    return bool(os.getenv("AWS_ACCESS_KEY_ID") and os.getenv("AWS_SECRET_ACCESS_KEY"))
-
-
 def _s3_error_code(err):
     code = getattr(err, "code", None)
     if code:
@@ -111,13 +107,13 @@ def _original_live(minio_client, minio_bucket, s3_client, s3_bucket, doc):
         return True
     if s3_client is not None and s3_bucket:
         present_s3 = _check_s3(s3_client, s3_bucket, name)
-    elif _s3_configured() or _tier_suggests_s3(doc):
-        # Creds exist but the client is down, or the tier hints at copies
-        # from an earlier credentialed period: unknown.
-        present_s3 = None
     else:
-        # No creds and a cold/unset tier: no S3 copy could exist.
-        present_s3 = False
+        # No usable S3 client: S3 state is unknown — even for a cold/unset
+        # tier and even without configured creds. Copies from an earlier
+        # credentialed period survive cred removal (tiering never deletes
+        # S3 without a client, and rewrites the tier to cold), so absence
+        # is unprovable from the doc alone. Callers keep/skip on None.
+        present_s3 = None
     if present_s3 is True:
         return True
     if present_minio is None or present_s3 is None:
@@ -178,10 +174,6 @@ def _clean_score(value) -> float:
         return max(float(value), 0.0)
     except (ValueError, OverflowError):
         return 0.0
-
-
-def _tier_suggests_s3(doc):
-    return (doc or {}).get("tier") in ("hot", "s3")
 
 
 def _minio_delete_verified(minio_client, bucket, name, stats, context):
@@ -257,18 +249,15 @@ def _merge_into_keeper(db, keeper_name, dup, minio_client, minio_bucket,
     dup_name = dup.get("name")
     dup_keys = [k for k in [dup_name, _doc_variant(dup)] if k]
 
-    # Without a usable S3 client we can only merge docs that cannot have
-    # S3 copies: a hot/s3 tier means S3 was verified at promotion time, and
-    # configured-but-unreachable creds mean we simply cannot check.
+    # Without a usable S3 client, absence of S3 copies is unprovable
+    # (stale copies from a credentialed period survive with a cold tier),
+    # so merging would orphan them with no doc left to revisit. Defer
+    # until S3 is reachable; hashing above still proceeds regardless.
     s3_usable = bool(s3_client and s3_bucket)
-    if not s3_usable and (_s3_configured() or _tier_suggests_s3(dup) or _tier_suggests_s3(keeper)):
-        if _s3_configured():
-            print(f"WARNING: skipping merge of {dup_name!r}: possible S3 copies "
-                  f"but S3 is unreachable; retry when connected")
-        else:
-            print(f"WARNING: skipping merge of {dup_name!r}: tier suggests S3 "
-                  f"copies but no S3 client is configured; add credentials to converge")
-        stats["errors"] += 1
+    if not s3_usable:
+        print(f"WARNING: skipping merge of {dup_name!r}: S3 unreachable or "
+              f"unconfigured; retry when connected")
+        stats["skipped"] += 1
         return False
 
     for key in dup_keys:
@@ -348,9 +337,13 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
 
     Tracks digests seen this run so reverse-order runs (no unique index
     yet) converge too, instead of merely erroring on the second $set.
-    With prune_missing=True, hashless docs whose objects are gone are
-    deleted instead of skipped (they 404 everywhere and can never match
-    a re-upload). Returns run stats; never raises.
+    Hashing always proceeds; merge and prune additionally require a
+    usable S3 client, because S3 absence is unprovable without one
+    (stale copies from a credentialed period survive with a cold tier
+    and no configured creds). Deferred duplicates are counted as
+    skipped, not errors. With prune_missing=True, hashless docs whose
+    objects are gone are deleted instead of skipped (they 404 everywhere
+    and can never match a re-upload). Returns run stats; never raises.
     """
     stats = {
         "scanned": 0,
@@ -360,6 +353,7 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
         "merged": 0,
         "pruned": 0,
         "s3_only": 0,
+        "skipped": 0,
         "errors": 0,
     }
     try:
@@ -399,7 +393,7 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
                     db, keeper, d, minio_client, minio_bucket, s3_client, s3_bucket)
                 if direction is None:
                     print(f"WARNING: cannot verify liveness for merge of {name!r}; keeping both docs")
-                    stats["errors"] += 1
+                    stats["skipped"] += 1
                     continue
                 if direction == "ghost":
                     seen[d["original_sha256"]] = name
@@ -445,15 +439,12 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
             if s3_client is not None and s3_bucket:
                 s3_orig = _check_s3(s3_client, s3_bucket, name)
                 s3_var = _check_s3(s3_client, s3_bucket, variant_key) if variant_key else False
-            elif _s3_configured() or _tier_suggests_s3(d):
-                # Creds exist but the client is down, or the tier hints at
-                # copies from an earlier credentialed period: unknown.
+            else:
+                # No usable S3 client: unknown (see _original_live). Never
+                # assume absent: stale copies from a credentialed period
+                # survive with a cold tier and no configured creds.
                 s3_orig = None
                 s3_var = None
-            else:
-                # No creds and a cold/unset tier: no S3 copy could exist.
-                s3_orig = False
-                s3_var = False
             if s3_orig is True:
                 print(f"INFO: {name!r} is S3-only; keeping doc (leaving hash unset)")
                 stats["s3_only"] += 1
@@ -491,7 +482,7 @@ def backfill_missing_hashes(db, minio_client, minio_bucket: str,
                 db, keeper, d, minio_client, minio_bucket, s3_client, s3_bucket)
             if direction is None:
                 print(f"WARNING: cannot verify liveness for merge of {name!r}; leaving hashless")
-                stats["errors"] += 1
+                stats["skipped"] += 1
                 continue
             if direction == "ghost":
                 seen[digest] = name
