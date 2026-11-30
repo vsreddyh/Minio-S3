@@ -45,13 +45,12 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   the same caller inside `VIEW_COOLDOWN_S` (default 5 min). The cooldown is
   Redis-backed: while Redis is down a per-process fallback applies and the
   effective limit multiplies by worker count (same degraded mode as likes).
+  The cooldown identity is the direct peer IP (or the rightmost untrusted
+  `X-Forwarded-For` entry behind `TRUSTED_PROXY_CIDRS` proxies).
 - `POST /images/{name}/like` / `POST /images/{name}/unlike` record an
-  idempotent like for the caller's IP (`liked_by` voter set + `likes` count in
-  MongoDB, included in `GET /images`). No sign-in yet (see limitations), so
-  callers behind the same NAT share one identity; behind a reverse proxy set
-  `TRUSTED_PROXY_CIDRS` and make the proxy append (not pass through)
-  `X-Forwarded-For` — only the rightmost untrusted entry is honored.
-  State-changing actions are rate-limited to 30/min per caller
+  idempotent like for the signed-in user (`liked_by` voter set + `likes`
+  count in MongoDB, included in `GET /images`); anonymous calls get 401.
+  State-changing actions are rate-limited to 30/min per user
   (`LIKE_RATE_LIMIT` / `LIKE_RATE_WINDOW_S`); repeat no-ops are free. The
   limiter is Redis-backed: while Redis is down a per-process fallback applies
   and the effective limit multiplies by worker count (degraded mode only).
@@ -63,6 +62,11 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   Sort toggle: Recent (newest first) vs Top (likes desc, views break ties —
   a UI ordering, not the worker's decayed tiering score). All calls use
   the build-time `VITE_API_BASE_URL`, so tunnel URLs work unmodified.
+- `POST /auth/register` / `POST /auth/login` (username 3-32 chars
+  `[A-Za-z0-9_-]`, password 8+ chars, argon2-hashed) return a bearer JWT
+  (`JWT_SECRET` from env so restarts don't invalidate tokens; long-lived
+  `JWT_EXPIRY_HOURS`, default 720). The gallery prompts anonymous likers
+  to sign in; the token persists in `localStorage` across refreshes.
 - `GET /health` pings all four backing services. Overall status is `degraded`
   (HTTP 503) whenever any service reports `error`; when every service is
   `healthy`/`unavailable`, Mongo decides between `healthy` and `degraded`.
@@ -126,9 +130,9 @@ The tests mock the backing services and do not require Docker.
 
 ## Known limitations
 
-- No auth (see #14), delete endpoint, or pagination yet. Likes are keyed to
-  client IP until sign-in lands, so NAT/proxy sharing collapses multiple
-  humans into one identity.
+- No delete endpoint or pagination yet. Likes require a signed-in account
+  (uploads stay anonymous); view cooldowns are still keyed to client IP,
+  so NAT/proxy sharing collapses multiple humans into one identity there.
 - MongoDB, MinIO, S3, and Redis clients silently degrade to `None` when they are
   unreachable; the API still starts and `/health` shows which service is down.
 - The frontend shows a broken image if `object_url` is `null`. That means

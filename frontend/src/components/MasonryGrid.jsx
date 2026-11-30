@@ -3,32 +3,53 @@ import Masonry from 'react-masonry-css';
 import { API_BASE_URL } from '../config';
 import './MasonryGrid.css';
 
-// localStorage key holding the viewer's liked image names (pre-auth stand-in
-// for a user id until sign-in lands in #14).
-const LIKED_KEY = 'minios3:liked';
+// localStorage keys for the signed-in viewer (per-user liked sets + bearer
+// token; anonymous viewers use the :anon bucket until sign-in).
+export const TOKEN_KEY = 'minios3:token';
+export const USER_KEY = 'minios3:user';
 
-const loadLiked = () => {
+const likedKeyFor = (username) => `minios3:liked:${username || 'anon'}`;
+
+const loadLiked = (username) => {
+  const key = likedKeyFor(username);
   try {
     if (typeof localStorage === 'undefined') return new Set();
-    const raw = localStorage.getItem(LIKED_KEY);
-    const arr = raw ? JSON.parse(raw) : [];
-    if (!Array.isArray(arr)) return new Set();
-    return new Set(arr.filter((x) => typeof x === 'string' && x));
+    const raw = localStorage.getItem(key);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        return new Set(arr.filter((x) => typeof x === 'string' && x));
+      }
+    }
+    // One-time carry-over from the pre-auth global key.
+    if (username) {
+      const legacy = localStorage.getItem('minios3:liked');
+      if (legacy) {
+        const arr = JSON.parse(legacy);
+        if (Array.isArray(arr)) {
+          const carried = new Set(arr.filter((x) => typeof x === 'string' && x));
+          localStorage.setItem(key, JSON.stringify([...carried]));
+          return carried;
+        }
+      }
+    }
   } catch {
-    return new Set();
+    // Corrupt storage: start fresh.
   }
+  return new Set();
 };
 
-const saveLiked = (liked) => {
+const saveLiked = (username, liked) => {
   try {
     if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(LIKED_KEY, JSON.stringify([...liked]));
+    localStorage.setItem(likedKeyFor(username), JSON.stringify([...liked]));
   } catch {
     // Private mode / quota: hearts still work for this page-load.
   }
 };
 
 const MasonryGrid = forwardRef((props, ref) => {
+  const { token, username, onRequireAuth } = props || {};
   const [images, setImages] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -36,8 +57,13 @@ const MasonryGrid = forwardRef((props, ref) => {
   // per load, so scrolling back and forth can't inflate views (the backend
   // cooldown window is only a backstop against refresh-spam).
   const viewedRef = useRef(new Set());
-  // Viewer's liked names, persisted across reloads until sign-in (#14).
-  const [likedSet, setLikedSet] = useState(loadLiked);
+  // Viewer's liked names, persisted per user across reloads.
+  const [likedSet, setLikedSet] = useState(() => loadLiked(username));
+
+  // Switching accounts swaps the liked set.
+  useEffect(() => {
+    setLikedSet(loadLiked(username));
+  }, [username]);
   // Sort toggle: recent (newest first by createdAt) vs top (likes desc,
   // views break ties — a UI ordering, not the worker's decayed score).
   const [sortMode, setSortMode] = useState('recent');
@@ -115,6 +141,11 @@ const MasonryGrid = forwardRef((props, ref) => {
   const toggleLike = async (img) => {
     const name = img && img.name;
     if (!name || pendingRef.current.has(name)) return;
+    if (!token) {
+      // Anonymous viewers can't like: prompt sign-in instead of POSTing.
+      if (onRequireAuth) onRequireAuth();
+      return;
+    }
     const wasLiked = likedSet.has(name);
     const delta = wasLiked ? -1 : 1;
     pendingRef.current.add(name);
@@ -123,7 +154,7 @@ const MasonryGrid = forwardRef((props, ref) => {
       setLikedSet((prev) => {
         const next = new Set(prev);
         fn(next);
-        saveLiked(next);
+        saveLiked(username, next);
         return next;
       });
     };
@@ -145,8 +176,17 @@ const MasonryGrid = forwardRef((props, ref) => {
     try {
       const res = await fetch(
         `${API_BASE_URL}/images/${encodeURIComponent(name)}/${wasLiked ? 'unlike' : 'like'}`,
-        { method: 'POST' }
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        }
       );
+      if (res.status === 401) {
+        // Token expired or revoked: send the viewer back to sign-in and
+        // roll back below.
+        if (onRequireAuth) onRequireAuth();
+        throw new Error('Signed out — please sign in again');
+      }
       if (!res.ok) throw new Error(`Like API error: ${res.status}`);
       const body = await res.json();
       if (body && typeof body.likes === 'number') {

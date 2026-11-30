@@ -37,7 +37,9 @@ Configuration is read from the environment (see `../.env.example`):
 `hot` at/above promote, `cold` below demote — the S3 copy is dropped only
 when a MinIO copy exists, an S3-only last copy below promote stays `s3` —
 `s3` keeps a copy in between),
-`WEBP_QUALITY` (WebP variant quality, 1-100, default 80).
+`WEBP_QUALITY` (WebP variant quality, 1-100, default 80),
+`JWT_SECRET` (HS256 secret; generated per boot with a warning when unset —
+set it so tokens survive restarts), `JWT_EXPIRY_HOURS` (default 720).
 
 ## Tests
 

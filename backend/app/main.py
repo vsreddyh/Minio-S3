@@ -26,6 +26,8 @@ import redis
 from .schemas import Image, ImageOut, LikeResponse, ViewResponse
 from .tiering import _aws_region, _redis_url
 from . import variants
+from . import auth
+from .schemas import RegisterIn, LoginIn, TokenOut
 
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://admin:password123@localhost:27017")
@@ -173,6 +175,7 @@ def startup_db_client():
     _ensure_views_fields()
     _ensure_tiering_fields()
     _ensure_variant_fields()
+    auth.ensure_user_index(getattr(app.state, "db", None))
 
 
 def _ensure_variant_fields() -> None:
@@ -1147,16 +1150,16 @@ def _like_status(name: str, caller: str) -> LikeResponse:
 
 @app.post("/images/{name}/like", response_model=LikeResponse)
 def like_image(name: str, request: Request):
-    """Idempotently like an image as the caller. Double-like doesn't double-count."""
+    """Idempotently like an image as the signed-in user. Double-like doesn't double-count."""
     if app.state.db is None:
         raise HTTPException(status_code=503, detail="Database not available")
+    caller = auth.require_user(request)
     doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
-    caller = _caller_identity(request)
     if caller in _voter_ids(doc.get("liked_by")):
         return _like_status(name, caller)  # no-op: consumes no quota
-    _check_like_rate_limit(caller)
+    _check_like_rate_limit(f"user:{caller}")
     # Atomic: only increment when this caller hasn't liked yet. Also backfills
     # pre-likes docs (missing liked_by/likes) via $addToSet/$inc.
     _apply_like_update(name, caller, like=True)
@@ -1165,17 +1168,59 @@ def like_image(name: str, request: Request):
 
 @app.post("/images/{name}/unlike", response_model=LikeResponse)
 def unlike_image(name: str, request: Request):
-    """Idempotently remove the caller's like. Unliking twice stays at one decrement."""
+    """Idempotently remove the signed-in user's like. Unliking twice stays at one decrement."""
     if app.state.db is None:
         raise HTTPException(status_code=503, detail="Database not available")
+    caller = auth.require_user(request)
     doc = app.state.db.images.find_one({"name": name}, {"_id": 0})
     if doc is None:
         raise HTTPException(status_code=404, detail="Image not found")
-    caller = _caller_identity(request)
     if caller not in _voter_ids(doc.get("liked_by")):
         # Absent (or corrupt, which _like_status heals) membership: nothing
         # to remove and no quota consumed.
         return _like_status(name, caller)
-    _check_like_rate_limit(caller)
+    _check_like_rate_limit(f"user:{caller}")
     _apply_like_update(name, caller, like=False)
     return _like_status(name, caller)
+
+
+@app.post("/auth/register", response_model=TokenOut, status_code=201)
+def register_user(body: RegisterIn):
+    """Create an account and return a bearer token (auto sign-in)."""
+    if app.state.db is None:
+        raise HTTPException(status_code=503, detail="Database not available")
+    try:
+        existing = app.state.db.users.find_one({"username": body.username})
+    except Exception:
+        existing = None
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="Username is taken")
+    try:
+        app.state.db.users.insert_one(
+            {
+                "username": body.username,
+                "password_hash": auth.hash_password(body.password),
+                "createdAt": datetime.utcnow(),
+            }
+        )
+    except Exception as e:
+        # Most likely a duplicate-username race on the unique index.
+        raise HTTPException(status_code=409, detail="Username is taken")
+    return TokenOut(username=body.username, token=auth.create_token(body.username))
+
+
+@app.post("/auth/login", response_model=TokenOut)
+def login_user(body: LoginIn):
+    """Exchange username + password for a bearer token."""
+    if app.state.db is None:
+        raise HTTPException(status_code=503, detail="Database not available")
+    try:
+        doc = app.state.db.users.find_one({"username": body.username})
+    except Exception:
+        doc = None
+    if doc is None or not auth.verify_password(
+        doc.get("password_hash"), body.password
+    ):
+        # Same message either way: don't reveal which half was wrong.
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    return TokenOut(username=doc["username"], token=auth.create_token(doc["username"]))

@@ -65,6 +65,10 @@ services:
       # Transcoding (WebP variant alongside the original on upload)
       - WEBP_QUALITY=${WEBP_QUALITY:-80}
 
+      # Auth (JWT bearer for likes; uploads/listing stay open)
+      - JWT_SECRET=${JWT_SECRET:-}
+      - JWT_EXPIRY_HOURS=${JWT_EXPIRY_HOURS:-720}
+
   # MongoDB service
   mongo:
     image: mongo:noble

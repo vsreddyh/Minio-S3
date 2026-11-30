@@ -1,0 +1,115 @@
+"""Simple token auth for engagement endpoints (issue #14).
+
+Register + login with argon2-hashed passwords, JWT bearer tokens (HS256,
+long-lived expiry to start). The secret comes from ``JWT_SECRET`` so
+backend restarts don't invalidate outstanding tokens; when unset a random
+per-boot secret is generated with a loud warning (dev convenience only —
+set it in production).
+"""
+
+import os
+import secrets
+
+from fastapi import HTTPException, Request
+
+JWT_SECRET_ENV = "JWT_SECRET"
+JWT_EXPIRY_ENV = "JWT_EXPIRY_HOURS"
+DEFAULT_EXPIRY_HOURS = 24 * 30
+
+_secret_cache: dict = {}
+
+
+def get_jwt_secret() -> str:
+    """Configured secret, or a generated ephemeral one (dev only)."""
+    if "secret" not in _secret_cache:
+        configured = os.getenv(JWT_SECRET_ENV, "")
+        if configured:
+            _secret_cache["secret"] = configured
+        else:
+            _secret_cache["secret"] = secrets.token_hex(32)
+            print(
+                f"WARNING: {JWT_SECRET_ENV} is not set; using a random "
+                "per-boot secret. Outstanding tokens will NOT survive a "
+                "restart. Set it in production (.env.example)."
+            )
+    return _secret_cache["secret"]
+
+
+def _expiry_hours() -> int:
+    from .main import _int_env
+
+    return _int_env(JWT_EXPIRY_ENV, DEFAULT_EXPIRY_HOURS, minimum=1)
+
+
+def hash_password(password: str) -> str:
+    from argon2 import PasswordHasher
+
+    return PasswordHasher().hash(password)
+
+
+def verify_password(password_hash, password: str) -> bool:
+    if not isinstance(password_hash, str) or not password_hash:
+        return False
+    try:
+        from argon2 import PasswordHasher
+
+        return PasswordHasher().verify(password_hash, password)
+    except Exception:
+        return False
+
+
+def create_token(username: str) -> str:
+    import jwt
+    from datetime import datetime, timedelta
+
+    now = datetime.utcnow()
+    payload = {
+        "sub": username,
+        "iat": now,
+        "exp": now + timedelta(hours=_expiry_hours()),
+    }
+    return jwt.encode(payload, get_jwt_secret(), algorithm="HS256")
+
+
+def username_from_token(token: str) -> str | None:
+    """Username for a valid token, else None (bad/expired/missing)."""
+    if not isinstance(token, str) or not token.strip():
+        return None
+    try:
+        import jwt
+
+        payload = jwt.decode(
+            token.strip(), get_jwt_secret(), algorithms=["HS256"]
+        )
+    except Exception:
+        return None
+    username = payload.get("sub")
+    return username if isinstance(username, str) and username else None
+
+
+def require_user(request: Request | None) -> str:
+    """Authenticated username or 401. Likes are signed-in only (#14)."""
+    auth = ""
+    try:
+        auth = (request.headers.get("authorization", "") if request else "") or ""
+    except Exception:
+        auth = ""
+    scheme, _, token = auth.partition(" ")
+    username = (
+        username_from_token(token)
+        if scheme.lower() == "bearer" and token.strip()
+        else None
+    )
+    if username is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return username
+
+
+def ensure_user_index(db) -> None:
+    """Unique usernames. Best-effort so a half-reachable Mongo never breaks boot."""
+    if db is None:
+        return
+    try:
+        db.users.create_index("username", unique=True)
+    except Exception:
+        pass

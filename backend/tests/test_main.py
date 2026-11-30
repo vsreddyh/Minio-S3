@@ -3,6 +3,7 @@
 import asyncio
 import io
 import ipaddress
+import os
 import time
 from datetime import datetime
 from types import SimpleNamespace
@@ -89,6 +90,7 @@ class FakeCollection:
 class FakeDB:
     def __init__(self, docs=None):
         self.images = FakeCollection(docs)
+        self.users = FakeCollection([])
 
     def command(self, name):
         return {"ok": 1}
@@ -217,8 +219,25 @@ def healthy_state():
     main._view_cooldown.clear()
 
 
-def _req(host="1.2.3.4", xff=None):
+def _user_token(username="alice", password="password123"):
+    os.environ["JWT_SECRET"] = "test-secret"
+    main.auth._secret_cache.clear()
+    users = getattr(getattr(main.app.state, "db", None), "users", None)
+    if users is not None and users.find_one({"username": username}) is None:
+        users.insert_one(
+            {
+                "username": username,
+                "password_hash": main.auth.hash_password(password),
+                "createdAt": "2026-01-01T00:00:00",
+            }
+        )
+    return main.auth.create_token(username)
+
+
+def _req(host="1.2.3.4", xff=None, user="alice"):
     headers = {"x-forwarded-for": xff} if xff else {}
+    if user is not None:
+        headers["authorization"] = f"Bearer {_user_token(user)}"
     return SimpleNamespace(headers=headers, client=SimpleNamespace(host=host))
 
 
@@ -311,19 +330,43 @@ def test_list_images_includes_likes():
     assert docs[0]["object_url"] is None
 
 
-def test_like_is_idempotent_per_caller(healthy_state):
+def test_like_is_idempotent_per_user(healthy_state):
     main.app.state.db = FakeDB(
         [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
     )
 
-    first = main.like_image("a.png", _req("9.9.9.9"))
+    first = main.like_image("a.png", _req("9.9.9.9", user="alice"))
     assert (first.name, first.likes, first.liked) == ("a.png", 1, True)
 
-    second = main.like_image("a.png", _req("9.9.9.9"))
+    second = main.like_image("a.png", _req("9.9.9.9", user="alice"))
     assert (second.name, second.likes, second.liked) == ("a.png", 1, True)
 
-    other = main.like_image("a.png", _req("8.8.8.8"))
+    other = main.like_image("a.png", _req("8.8.8.8", user="bob"))
     assert (other.likes, other.liked) == (2, True)
+
+
+def test_anonymous_like_is_401(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        main.like_image("a.png", _req(user=None))
+    assert exc.value.status_code == 401
+
+    with pytest.raises(HTTPException) as exc:
+        main.unlike_image("a.png", _req(user=None))
+    assert exc.value.status_code == 401
+
+    with pytest.raises(HTTPException) as exc:
+        main.like_image(
+            "a.png",
+            SimpleNamespace(
+                headers={"authorization": "Bearer bogus.token.here"},
+                client=SimpleNamespace(host="1.1.1.1"),
+            ),
+        )
+    assert exc.value.status_code == 401
 
 
 def test_unlike_is_idempotent_and_clamps_at_zero(healthy_state):
@@ -347,6 +390,74 @@ def test_like_404_for_unknown_image(healthy_state):
     with pytest.raises(HTTPException) as exc:
         main.unlike_image("nope.png", _req())
     assert exc.value.status_code == 404
+
+
+def test_register_and_login_roundtrip(healthy_state):
+    main.app.state.db = FakeDB([])
+
+    created = main.register_user(
+        main.RegisterIn(username="carol", password="password123")
+    )
+    assert created.username == "carol"
+    assert created.token_type == "bearer"
+    assert main.auth.username_from_token(created.token) == "carol"
+
+    logged_in = main.login_user(
+        main.LoginIn(username="carol", password="password123")
+    )
+    assert logged_in.username == "carol"
+    assert main.auth.username_from_token(logged_in.token) == "carol"
+
+
+def test_register_duplicate_is_409(healthy_state):
+    main.app.state.db = FakeDB([])
+    main.register_user(main.RegisterIn(username="dave", password="password123"))
+    with pytest.raises(HTTPException) as exc:
+        main.register_user(main.RegisterIn(username="dave", password="otherpass1"))
+    assert exc.value.status_code == 409
+
+
+def test_login_wrong_password_is_401(healthy_state):
+    main.app.state.db = FakeDB([])
+    main.register_user(main.RegisterIn(username="erin", password="password123"))
+    with pytest.raises(HTTPException) as exc:
+        main.login_user(main.LoginIn(username="erin", password="wrongpass1"))
+    assert exc.value.status_code == 401
+    with pytest.raises(HTTPException) as exc:
+        main.login_user(main.LoginIn(username="nobody", password="password123"))
+    assert exc.value.status_code == 401
+
+
+def test_register_validates_input(healthy_state):
+    import pydantic
+
+    main.app.state.db = FakeDB([])
+    with pytest.raises(pydantic.ValidationError):
+        main.RegisterIn(username="ab", password="password123")
+    with pytest.raises(pydantic.ValidationError):
+        main.RegisterIn(username="bad name!", password="password123")
+    with pytest.raises(pydantic.ValidationError):
+        main.RegisterIn(username="fine_name-1", password="short")
+
+
+def test_expired_token_is_401(healthy_state, monkeypatch):
+    import jwt as pyjwt
+
+    main.app.state.db = FakeDB([])
+    monkeypatch.setenv("JWT_SECRET", "test-secret")
+    main.auth._secret_cache.clear()
+    stale = pyjwt.encode(
+        {"sub": "alice", "exp": datetime(2000, 1, 1)},
+        "test-secret",
+        algorithm="HS256",
+    )
+    req = SimpleNamespace(
+        headers={"authorization": f"Bearer {stale}"},
+        client=SimpleNamespace(host="1.1.1.1"),
+    )
+    with pytest.raises(HTTPException) as exc:
+        main.like_image("a.png", req)
+    assert exc.value.status_code == 401
 
 
 def test_like_rate_limited_shared_bucket(healthy_state, monkeypatch):
@@ -510,7 +621,7 @@ def test_list_and_like_agree_on_corrupt_docs(healthy_state):
     assert (out.likes, out.liked) == (2, True)
     stored = main.app.state.db.images.find_one({"name": "wrongtype.png"})
     assert stored["likes"] == 2
-    assert sorted(stored["liked_by"]) == ["9.9.9.9", "a"]
+    assert sorted(stored["liked_by"]) == ["a", "alice"]
 
 
 def test_corrupt_liked_by_reads_zero_on_both_paths(healthy_state):
@@ -534,7 +645,7 @@ def test_corrupt_liked_by_reads_zero_on_both_paths(healthy_state):
     assert (out.likes, out.liked) == (1, True)
     stored = main.app.state.db.images.find_one({"name": "badset.png"})
     assert stored["likes"] == 1
-    assert stored["liked_by"] == ["1.1.1.1"]
+    assert stored["liked_by"] == ["alice"]
 
 
 def test_duplicate_voters_never_inflate_count(healthy_state):
@@ -554,13 +665,13 @@ def test_duplicate_voters_never_inflate_count(healthy_state):
 
     # One voter, not two, on both paths ...
     assert main.list_images()[0]["likes"] == 1
-    out = main.like_image("dupes.png", _req("b"))
+    out = main.like_image("dupes.png", _req("b", user="ivan"))
     assert (out.likes, out.liked) == (2, True)
 
     # ... and the stored doc is deduped.
     stored = main.app.state.db.images.find_one({"name": "dupes.png"})
     assert stored["likes"] == 2
-    assert sorted(stored["liked_by"]) == ["a", "b"]
+    assert sorted(stored["liked_by"]) == ["a", "ivan"]
 
 
 def test_migration_dedupes_voters(healthy_state):
@@ -693,7 +804,7 @@ def test_redis_stuck_key_gets_ttl_and_recovers(healthy_state):
     )
 
     # Legacy key stuck without a TTL and over the limit: still 429 once ...
-    key = "likes:ratelimit:5.5.5.5"
+    key = "likes:ratelimit:user:alice"
     r.vals[key] = 999
     with pytest.raises(HTTPException) as exc:
         main.like_image("a.png", _req("5.5.5.5"))
