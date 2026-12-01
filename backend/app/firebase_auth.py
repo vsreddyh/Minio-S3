@@ -39,19 +39,34 @@ def _credential():
     /run/secrets/firebase.json (the docker-compose mount convention).
     Entries that are not regular files (e.g. an empty directory Docker
     creates when the host file is missing) are skipped instead of
-    crashing Certificate().
+    crashing Certificate(). Every decision is logged so a default
+    `compose up` says exactly which file was tried.
     """
     from firebase_admin import credentials
 
+    tried = []
     raw_json = os.getenv("FIREBASE_CREDENTIALS_JSON", "")
     if raw_json.strip():
+        print("Firebase Admin using service account from FIREBASE_CREDENTIALS_JSON")
         return credentials.Certificate(json.loads(raw_json))
     for candidate in (
         (os.getenv("FIREBASE_CREDENTIALS_PATH", "") or "").strip(),
         "/run/secrets/firebase.json",
     ):
-        if candidate and os.path.isfile(candidate):
+        if not candidate:
+            continue
+        tried.append(candidate)
+        if os.path.isfile(candidate):
+            print(f"Firebase Admin using service account file {candidate}")
             return credentials.Certificate(candidate)
+        print(f"WARNING: Firebase credential file not found, skipping: {candidate}")
+    if tried:
+        print(
+            "WARNING: no Firebase service-account key found "
+            f"(tried: {', '.join(tried)}); falling back to ADC"
+        )
+    else:
+        print("WARNING: no Firebase credential configured; falling back to ADC")
     return None
 
 
@@ -87,6 +102,9 @@ def verify_id_token(id_token: str) -> dict:
     """Verify a Firebase ID token. Returns {uid, email, email_verified}."""
     _init_app()
     if _init_state["error"]:
+        # Client stays generic (no operator paths leak); the cause is in
+        # the backend logs from _credential()/init.
+        print(f"WARNING: Firebase auth unavailable: {_init_state['error']}")
         raise HTTPException(status_code=503, detail="Auth not configured")
     try:
         from firebase_admin import auth as fb_auth

@@ -165,8 +165,10 @@ const MasonryGrid = forwardRef((props, ref) => {
     const resolveToken = getToken
       ? () => getToken()
       : async () => token;
-    if (!username && !getToken && !token) {
-      // Anonymous viewers can't like: prompt sign-in instead of POSTing.
+    if (!username && !token) {
+      // Anonymous viewer (no identity at all): prompt sign-in before any
+      // optimistic update, so the heart never flickers. getToken alone is
+      // not proof of a session — it resolves to null when logged out.
       if (onRequireAuth) onRequireAuth();
       return;
     }

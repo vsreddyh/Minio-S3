@@ -90,10 +90,13 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   and the effective limit multiplies by worker count (degraded mode only).
 - Gallery (`frontend/src/components/MasonryGrid.jsx`): heart button on each
   card with live count — optimistic increment, rollback on API error. Liked
-  state and bearer token persist per signed-in user in `localStorage`
-  (`minios3:liked:<username>`, one-time carry-over from the pre-auth key,
+  state persists per signed-in user in `localStorage`
+  (`minios3:liked:<email>`, one-time carry-over from the pre-auth key,
   then deleted); anonymous viewers are prompted to sign in instead of
-  toggling, so nothing is stored for them. Cards render a
+  toggling, so nothing is stored for them. Auth is Firebase-only
+  (email/password + verification email, or Google if enabled): the client
+  holds the Firebase session and fetches a fresh ID token per like — no
+  app token is stored. Cards render a
   `<picture>` element with the WebP `variant_url` source and original-format
   `<img>` fallback. Clicking a card opens a floating preview (lightbox)
   with a like button and share links (copy link, native share, X,
@@ -101,14 +104,15 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   Sort toggle: Recent (newest first) vs Top (likes desc, views break ties —
   a UI ordering, not the worker's decayed tiering score). All calls use
   the build-time `VITE_API_BASE_URL`, so tunnel URLs work unmodified.
-- `POST /auth/register` (username 3-32 chars `[A-Za-z0-9_-]`, password 8+
-  chars, argon2-hashed; reserved names rejected) and `POST /auth/login`
-  return a bearer JWT (`JWT_SECRET` from env — set it so restarts don't
-  invalidate tokens; unset means a random per-boot secret with a loud
-  warning; long-lived `JWT_EXPIRY_HOURS`, default 720). Login accepts any
-  non-empty credentials shape and answers 401 generically (no
-  user-enumeration); the gallery prompts anonymous likers
-  to sign in; the token persists in `localStorage` across refreshes.
+- Auth is Firebase-only (verified email required): sign in with the
+  Firebase SDK in the gallery (email/password; a verification link is
+  emailed on register, plus `Forgot password?` reset and resend). The
+  client sends the Firebase ID token as `Bearer`; the backend verifies it
+  with `firebase-admin` (`FIREBASE_PROJECT_ID` + service-account key —
+  see `docker-compose.yml`; likes/`GET /auth/me` answer 503 `Auth not
+  configured` until those are set). Tokens with `email_verified: false`
+  get 403; the legacy `POST /auth/register|login` JWT endpoints are gone
+  (410). The stable voter id is the Firebase `uid`.
 - `GET /health` pings all four backing services. Overall status is `degraded`
   (HTTP 503) whenever any service reports `error`; when every service is
   `healthy`/`unavailable`, Mongo decides between `healthy` and `degraded`.
@@ -149,6 +153,16 @@ VITE_API_BASE_URL=http://localhost:8000 docker compose build frontend
 
 Use a browser-reachable URL (the default `http://localhost:8000`), not the
 compose-internal `backend:8000` hostname.
+
+Firebase Web keys are build args too (`VITE_FIREBASE_API_KEY`,
+`VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_APP_ID`, and
+`VITE_FIREBASE_PROJECT_ID` which falls back to `FIREBASE_PROJECT_ID`);
+after changing any `VITE_*` value or `FIREBASE_PROJECT_ID`, rebuild or the
+browser keeps the old bundle:
+
+```bash
+docker compose up --build   # rebuilds images so new VITE_* values take effect
+```
 
 Services: `frontend`, `backend` (`vsreddyh/minios3backend`), `mongo:noble`,
 `redis:latest`, `minio` via `cgr.dev/chainguard/minio:latest` — see `docker-compose.yml`.

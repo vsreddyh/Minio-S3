@@ -41,8 +41,11 @@ without scheme; defaults to `localhost:9000`/plain HTTP), `AWS_ACCESS_KEY_ID`,
 when a MinIO copy exists, an S3-only last copy below promote stays `s3` —
 `s3` keeps a copy in between),
 `WEBP_QUALITY` (WebP variant quality, 1-100, default 80),
-`JWT_SECRET` (HS256 secret; generated per boot with a warning when unset —
-set it so tokens survive restarts), `JWT_EXPIRY_HOURS` (default 720).
+`FIREBASE_PROJECT_ID` + `FIREBASE_CREDENTIALS_JSON` /
+`FIREBASE_CREDENTIALS_PATH` (verified-email auth; likes and `/auth/me`
+answer 503 until a service-account key is configured).
+Legacy `JWT_SECRET` / `JWT_EXPIRY_HOURS` are unused since the Firebase-only
+migration (kept only so old `.env` files still boot).
 
 ## Tests
 
