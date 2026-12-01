@@ -8,6 +8,10 @@ services:
         # Baked into the static bundle at build time. Use a URL the browser
         # can reach (not the compose-internal backend hostname).
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+        VITE_FIREBASE_API_KEY: ${VITE_FIREBASE_API_KEY:-}
+        VITE_FIREBASE_AUTH_DOMAIN: ${VITE_FIREBASE_AUTH_DOMAIN:-}
+        VITE_FIREBASE_PROJECT_ID: ${VITE_FIREBASE_PROJECT_ID:-${FIREBASE_PROJECT_ID:-}}
+        VITE_FIREBASE_APP_ID: ${VITE_FIREBASE_APP_ID:-}
     restart: always
     ports:
       - "5173:5173"
@@ -49,7 +53,7 @@ services:
       - AWS_REGION=${AWS_REGION}
       - AWS_S3_BUCKET=${AWS_S3_BUCKET}
 
-      # Likes (per-user JWT; rate limit applies per user)
+      # Likes (verified Firebase uid; rate limit applies per user)
       - LIKE_RATE_LIMIT=${LIKE_RATE_LIMIT:-30}
       - LIKE_RATE_WINDOW_S=${LIKE_RATE_WINDOW_S:-60}
       # Only when behind a reverse proxy: CIDRs whose X-Forwarded-For to trust.
@@ -70,7 +74,15 @@ services:
       # Transcoding (WebP variant alongside the original on upload)
       - WEBP_QUALITY=${WEBP_QUALITY:-80}
 
-      # Auth (JWT bearer for likes; uploads/listing stay open)
+      # Auth: Firebase-only (verified email for likes). Paste the key JSON
+      # into FIREBASE_CREDENTIALS_JSON, or mount your own key file and point
+      # FIREBASE_CREDENTIALS_PATH at its container path. The backend also
+      # probes /run/secrets/firebase.json; without any key it still boots
+      # and likes + /auth/me answer 503 until one is set.
+      - FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID:-}
+      - FIREBASE_CREDENTIALS_JSON=${FIREBASE_CREDENTIALS_JSON:-}
+      - FIREBASE_CREDENTIALS_PATH=${FIREBASE_CREDENTIALS_PATH:-/run/secrets/firebase.json}
+      # Legacy JWT vars (unused when Firebase-only)
       - JWT_SECRET=${JWT_SECRET:-}
       - JWT_EXPIRY_HOURS=${JWT_EXPIRY_HOURS:-720}
 

@@ -1,82 +1,93 @@
-
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import './App.css'
 import Header from './components/Header'
 import MasonryGrid from './components/MasonryGrid'
 import AuthModal from './components/AuthModal'
-import { TOKEN_KEY, USER_KEY } from './components/MasonryGrid'
-
-const loadAuth = () => {
-  try {
-    if (typeof localStorage === 'undefined') return null;
-    const token = localStorage.getItem(TOKEN_KEY);
-    const username = localStorage.getItem(USER_KEY);
-    if (token && username) return { username, token };
-  } catch {
-    // Corrupt storage: start signed out.
-  }
-  return null;
-};
+import { fbOnAuth, fbLogout, fbIdToken, FIREBASE_CONFIGURED } from './firebase'
 
 function App() {
   const masonryRef = useRef(null);
-  const [auth, setAuth] = useState(loadAuth);
+  const [userEmail, setUserEmail] = useState(null);
+  const [hasSession, setHasSession] = useState(false);
   const [showAuth, setShowAuth] = useState(false);
+  const [authNotice, setAuthNotice] = useState(null);
+
+  useEffect(() => {
+    if (!FIREBASE_CONFIGURED) return;
+    return fbOnAuth((user) => {
+      // userEmail = verified identity for likes/voters; hasSession tracks
+      // the raw SDK session (unverified users keep one for resend).
+      setHasSession(!!user);
+      setUserEmail(user && user.emailVerified ? user.email : null);
+    });
+  }, []);
 
   const handleImageUploaded = () => {
-    // Refresh the masonry grid when a new image is uploaded
     if (masonryRef.current && masonryRef.current.refreshImages) {
       masonryRef.current.refreshImages();
     }
   };
 
-  const handleAuth = ({ username, token }) => {
-    try {
-      localStorage.setItem(TOKEN_KEY, token);
-      localStorage.setItem(USER_KEY, username);
-    } catch {
-      // Private mode: session-only auth still works for this page-load.
-    }
-    setAuth({ username, token });
+  const handleAuth = () => {
     setShowAuth(false);
+    setAuthNotice(null);
   };
 
-  const handleSignOut = () => {
+  const handleSignOut = async () => {
     try {
-      localStorage.removeItem(TOKEN_KEY);
-      localStorage.removeItem(USER_KEY);
-    } catch {
-      // Ignore storage errors on sign-out.
+      await fbLogout();
+    } finally {
+      setHasSession(false);
+      setUserEmail(null);
     }
-    setAuth(null);
   };
 
-  const handleAuthExpired = () => {
-    // Dead token (expired, revoked, or rotated server-side): drop it so
-    // the header stops claiming a session, then prompt a fresh sign-in.
-    handleSignOut();
+  const handleAuthExpired = async () => {
+    // Expired/revoked token (401): drop the Firebase session so the next
+    // sign-in starts clean, then prompt a fresh sign-in.
+    try {
+      await fbLogout();
+    } finally {
+      setHasSession(false);
+      setUserEmail(null);
+      setAuthNotice(null);
+      setShowAuth(true);
+    }
+  };
+
+  const handleUnverified = () => {
+    // Valid token but unverified email (403): keep the Firebase session
+    // (resend needs it) and open sign-in with the verify hint shown.
+    setAuthNotice('Email not verified — click the link in your inbox, then retry.');
     setShowAuth(true);
+  };
+
+  const handleCloseAuth = () => {
+    setShowAuth(false);
+    setAuthNotice(null);
   };
 
   return (
     <div className="app">
       <Header
         onImageUploaded={handleImageUploaded}
-        user={auth ? auth.username : null}
+        user={userEmail}
         onSignInClick={() => setShowAuth(true)}
         onSignOut={handleSignOut}
       />
       <main className="main-content">
         <MasonryGrid
           ref={masonryRef}
-          token={auth ? auth.token : null}
-          username={auth ? auth.username : null}
+          userEmail={userEmail}
+          hasSession={hasSession}
+          getToken={fbIdToken}
           onRequireAuth={() => setShowAuth(true)}
           onAuthExpired={handleAuthExpired}
+          onUnverified={handleUnverified}
         />
       </main>
       {showAuth && (
-        <AuthModal onClose={() => setShowAuth(false)} onAuth={handleAuth} />
+        <AuthModal onClose={handleCloseAuth} onAuth={handleAuth} notice={authNotice} />
       )}
     </div>
   )
