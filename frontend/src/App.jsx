@@ -8,12 +8,16 @@ import { fbOnAuth, fbLogout, fbIdToken, FIREBASE_CONFIGURED } from './firebase'
 function App() {
   const masonryRef = useRef(null);
   const [userEmail, setUserEmail] = useState(null);
+  const [hasSession, setHasSession] = useState(false);
   const [showAuth, setShowAuth] = useState(false);
   const [authNotice, setAuthNotice] = useState(null);
 
   useEffect(() => {
     if (!FIREBASE_CONFIGURED) return;
     return fbOnAuth((user) => {
+      // userEmail = verified identity for likes/voters; hasSession tracks
+      // the raw SDK session (unverified users keep one for resend).
+      setHasSession(!!user);
       setUserEmail(user && user.emailVerified ? user.email : null);
     });
   }, []);
@@ -33,6 +37,7 @@ function App() {
     try {
       await fbLogout();
     } finally {
+      setHasSession(false);
       setUserEmail(null);
     }
   };
@@ -43,6 +48,7 @@ function App() {
     try {
       await fbLogout();
     } finally {
+      setHasSession(false);
       setUserEmail(null);
       setAuthNotice(null);
       setShowAuth(true);
@@ -73,6 +79,7 @@ function App() {
         <MasonryGrid
           ref={masonryRef}
           userEmail={userEmail}
+          hasSession={hasSession}
           getToken={fbIdToken}
           onRequireAuth={() => setShowAuth(true)}
           onAuthExpired={handleAuthExpired}

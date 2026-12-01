@@ -61,7 +61,7 @@ const saveLiked = (username, liked) => {
 };
 
 const MasonryGrid = forwardRef((props, ref) => {
-  const { userEmail, getToken, onRequireAuth, onAuthExpired, onUnverified } = props || {};
+  const { userEmail, hasSession, getToken, onRequireAuth, onAuthExpired, onUnverified } = props || {};
   // Back-compat for callers still passing legacy props.
   const username = userEmail || props.username || null;
   const token = props.token || null;
@@ -166,10 +166,16 @@ const MasonryGrid = forwardRef((props, ref) => {
       ? () => getToken()
       : async () => token;
     if (!username && !token) {
-      // Anonymous viewer (no identity at all): prompt sign-in before any
-      // optimistic update, so the heart never flickers. getToken alone is
-      // not proof of a session — it resolves to null when logged out.
-      if (onRequireAuth) onRequireAuth();
+      // No verified identity. A raw Firebase session (e.g. registered but
+      // unverified — App maps those to null) means the verify hint, not a
+      // bare sign-in: no token call, no optimistic flicker, session kept
+      // for resend. Otherwise prompt sign-in.
+      if (hasSession) {
+        if (onUnverified) onUnverified();
+        else if (onRequireAuth) onRequireAuth();
+      } else if (onRequireAuth) {
+        onRequireAuth();
+      }
       return;
     }
     const wasLiked = likedSet.has(name);

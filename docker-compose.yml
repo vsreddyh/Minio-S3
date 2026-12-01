@@ -74,11 +74,13 @@ services:
       # Transcoding (WebP variant alongside the original on upload)
       - WEBP_QUALITY=${WEBP_QUALITY:-80}
 
-      # Auth: Firebase-only (verified email for likes)
+      # Auth: Firebase-only (verified email for likes). Paste the key JSON
+      # into FIREBASE_CREDENTIALS_JSON, or mount your own key file and point
+      # FIREBASE_CREDENTIALS_PATH at its container path. The backend also
+      # probes /run/secrets/firebase.json; without any key it still boots
+      # and likes + /auth/me answer 503 until one is set.
       - FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID:-}
       - FIREBASE_CREDENTIALS_JSON=${FIREBASE_CREDENTIALS_JSON:-}
-      # Defaults to the compose mount below, so `cp .env.example .env`
-      # works out of the box when the host key file exists.
       - FIREBASE_CREDENTIALS_PATH=${FIREBASE_CREDENTIALS_PATH:-/run/secrets/firebase.json}
       # Legacy JWT vars (unused when Firebase-only)
       - JWT_SECRET=${JWT_SECRET:-}
