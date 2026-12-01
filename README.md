@@ -109,8 +109,8 @@ React (Bun/Vite) ──► FastAPI :8000 ──┬──► MinIO (hot ingest)
   emailed on register, plus `Forgot password?` reset and resend). The
   client sends the Firebase ID token as `Bearer`; the backend verifies it
   with `firebase-admin` (`FIREBASE_PROJECT_ID` + service-account key —
-  see `docker-compose.yml`; likes/`GET /auth/me` answer 503 `Auth not
-  configured` until those are set). Tokens with `email_verified: false`
+  see `.env.example`; likes/`GET /auth/me` answer 503 `Auth not
+  configured` until one of those is set). Tokens with `email_verified: false`
   get 403; the legacy `POST /auth/register|login` JWT endpoints are gone
   (410). The stable voter id is the Firebase `uid`.
 - `GET /health` pings all four backing services. Overall status is `degraded`

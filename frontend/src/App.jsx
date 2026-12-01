@@ -9,6 +9,7 @@ function App() {
   const masonryRef = useRef(null);
   const [userEmail, setUserEmail] = useState(null);
   const [showAuth, setShowAuth] = useState(false);
+  const [authNotice, setAuthNotice] = useState(null);
 
   useEffect(() => {
     if (!FIREBASE_CONFIGURED) return;
@@ -25,6 +26,7 @@ function App() {
 
   const handleAuth = () => {
     setShowAuth(false);
+    setAuthNotice(null);
   };
 
   const handleSignOut = async () => {
@@ -36,15 +38,27 @@ function App() {
   };
 
   const handleAuthExpired = async () => {
-    // Token revoked/expired (401) or email unverified (403): drop the
-    // Firebase session so the next sign-in starts clean instead of
-    // re-sending the same rejected token, then prompt a fresh sign-in.
+    // Expired/revoked token (401): drop the Firebase session so the next
+    // sign-in starts clean, then prompt a fresh sign-in.
     try {
       await fbLogout();
     } finally {
       setUserEmail(null);
+      setAuthNotice(null);
       setShowAuth(true);
     }
+  };
+
+  const handleUnverified = () => {
+    // Valid token but unverified email (403): keep the Firebase session
+    // (resend needs it) and open sign-in with the verify hint shown.
+    setAuthNotice('Email not verified — click the link in your inbox, then retry.');
+    setShowAuth(true);
+  };
+
+  const handleCloseAuth = () => {
+    setShowAuth(false);
+    setAuthNotice(null);
   };
 
   return (
@@ -62,10 +76,11 @@ function App() {
           getToken={fbIdToken}
           onRequireAuth={() => setShowAuth(true)}
           onAuthExpired={handleAuthExpired}
+          onUnverified={handleUnverified}
         />
       </main>
       {showAuth && (
-        <AuthModal onClose={() => setShowAuth(false)} onAuth={handleAuth} />
+        <AuthModal onClose={handleCloseAuth} onAuth={handleAuth} notice={authNotice} />
       )}
     </div>
   )

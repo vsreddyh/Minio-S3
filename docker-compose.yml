@@ -53,7 +53,7 @@ services:
       - AWS_REGION=${AWS_REGION}
       - AWS_S3_BUCKET=${AWS_S3_BUCKET}
 
-      # Likes (per-user JWT; rate limit applies per user)
+      # Likes (verified Firebase uid; rate limit applies per user)
       - LIKE_RATE_LIMIT=${LIKE_RATE_LIMIT:-30}
       - LIKE_RATE_WINDOW_S=${LIKE_RATE_WINDOW_S:-60}
       # Only when behind a reverse proxy: CIDRs whose X-Forwarded-For to trust.
@@ -83,10 +83,6 @@ services:
       # Legacy JWT vars (unused when Firebase-only)
       - JWT_SECRET=${JWT_SECRET:-}
       - JWT_EXPIRY_HOURS=${JWT_EXPIRY_HOURS:-720}
-    volumes:
-      # Service-account key (gitignored). Container path must match
-      # FIREBASE_CREDENTIALS_PATH in .env.
-      - ./backend/.firebase-service-account.json:/run/secrets/firebase.json:ro
 
   # MongoDB service
   mongo:

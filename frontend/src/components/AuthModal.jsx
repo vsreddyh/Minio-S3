@@ -12,7 +12,7 @@ import './AuthModal.css';
 const RESET_SENT_INFO =
   'If an account exists for this email, a password reset link is on its way — check your inbox.';
 
-export default function AuthModal({ initialMode = 'login', onClose, onAuth }) {
+export default function AuthModal({ initialMode = 'login', onClose, onAuth, notice }) {
   const [mode, setMode] = useState(initialMode === 'register' ? 'register' : 'login');
   const [view, setView] = useState('auth'); // 'auth' | 'reset'
   const [email, setEmail] = useState('');
@@ -59,6 +59,13 @@ export default function AuthModal({ initialMode = 'login', onClose, onAuth }) {
 
   const resend = async () => {
     setError(null);
+    setInfo(null);
+    if (!FIREBASE_CONFIGURED) {
+      setError(
+        'Missing Firebase config — rebuild the frontend with your Firebase Web app keys.'
+      );
+      return;
+    }
     setBusy(true);
     try {
       await fbResendVerification();
@@ -183,6 +190,7 @@ export default function AuthModal({ initialMode = 'login', onClose, onAuth }) {
                 Firebase Web app keys.
               </p>
             )}
+            {notice && !info && !error && <p className="modal-info">{notice}</p>}
             <form onSubmit={submit} className="modal-form">
               <label>
                 Email

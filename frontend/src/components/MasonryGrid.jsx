@@ -61,7 +61,7 @@ const saveLiked = (username, liked) => {
 };
 
 const MasonryGrid = forwardRef((props, ref) => {
-  const { userEmail, getToken, onRequireAuth, onAuthExpired } = props || {};
+  const { userEmail, getToken, onRequireAuth, onAuthExpired, onUnverified } = props || {};
   // Back-compat for callers still passing legacy props.
   const username = userEmail || props.username || null;
   const token = props.token || null;
@@ -212,9 +212,17 @@ const MasonryGrid = forwardRef((props, ref) => {
           headers: { Authorization: `Bearer ${freshToken}` },
         }
       );
-      if (res.status === 401 || res.status === 403) {
-        // Revoked/expired token or unverified email: force a fresh sign-in.
-        // Rollback below restores the optimistic heart.
+      if (res.status === 403) {
+        // Valid token but unverified email: keep the Firebase session
+        // (resend needs it) and surface the verify hint instead of
+        // logging out into a bare sign-in form. Rollback below.
+        if (onUnverified) onUnverified();
+        else if (onRequireAuth) onRequireAuth();
+        throw new Error('Email not verified, check your inbox');
+      }
+      if (res.status === 401) {
+        // Expired or revoked token: clear the session, then prompt a
+        // fresh sign-in. Rollback below restores the optimistic heart.
         if (onAuthExpired) onAuthExpired();
         throw new Error('Signed out — please sign in again');
       }
