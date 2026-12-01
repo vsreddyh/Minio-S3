@@ -8,6 +8,10 @@ services:
         # Baked into the static bundle at build time. Use a URL the browser
         # can reach (not the compose-internal backend hostname).
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+        VITE_FIREBASE_API_KEY: ${VITE_FIREBASE_API_KEY:-}
+        VITE_FIREBASE_AUTH_DOMAIN: ${VITE_FIREBASE_AUTH_DOMAIN:-}
+        VITE_FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-}
+        VITE_FIREBASE_APP_ID: ${VITE_FIREBASE_APP_ID:-}
     restart: always
     ports:
       - "5173:5173"
@@ -70,9 +74,17 @@ services:
       # Transcoding (WebP variant alongside the original on upload)
       - WEBP_QUALITY=${WEBP_QUALITY:-80}
 
-      # Auth (JWT bearer for likes; uploads/listing stay open)
+      # Auth: Firebase-only (verified email for likes)
+      - FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID:-}
+      - FIREBASE_CREDENTIALS_JSON=${FIREBASE_CREDENTIALS_JSON:-}
+      - FIREBASE_CREDENTIALS_PATH=${FIREBASE_CREDENTIALS_PATH:-}
+      # Legacy JWT vars (unused when Firebase-only)
       - JWT_SECRET=${JWT_SECRET:-}
       - JWT_EXPIRY_HOURS=${JWT_EXPIRY_HOURS:-720}
+    volumes:
+      # Service-account key (gitignored). Container path must match
+      # FIREBASE_CREDENTIALS_PATH in .env.
+      - ./backend/.firebase-service-account.json:/run/secrets/firebase.json:ro
 
   # MongoDB service
   mongo:

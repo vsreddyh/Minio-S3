@@ -15,10 +15,18 @@ RUN bun install
 
 COPY . ./
 
-# Vite inlines VITE_* variables at build time, so the API base must be supplied
-# as a build argument (docker-compose passes it in).
+# Vite inlines VITE_* variables at build time, so the API base and Firebase
+# web config must be supplied as build arguments (docker-compose passes them).
 ARG VITE_API_BASE_URL=http://localhost:8000
 ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
+ARG VITE_FIREBASE_API_KEY=
+ENV VITE_FIREBASE_API_KEY=${VITE_FIREBASE_API_KEY}
+ARG VITE_FIREBASE_AUTH_DOMAIN=
+ENV VITE_FIREBASE_AUTH_DOMAIN=${VITE_FIREBASE_AUTH_DOMAIN}
+ARG VITE_FIREBASE_PROJECT_ID=
+ENV VITE_FIREBASE_PROJECT_ID=${VITE_FIREBASE_PROJECT_ID}
+ARG VITE_FIREBASE_APP_ID=
+ENV VITE_FIREBASE_APP_ID=${VITE_FIREBASE_APP_ID}
 RUN bun run build
 
 # Install a simple HTTP server

@@ -68,6 +68,28 @@
   margin: 0;
 }
 
+.modal-title {
+  margin: 0 0 0.25rem;
+  font-size: 1.05rem;
+}
+
+.modal-hint {
+  margin: 0 0 0.25rem;
+  font-size: 0.85rem;
+  color: #555;
+}
+
+.modal-link {
+  align-self: flex-start;
+  background: none;
+  border: none;
+  padding: 0;
+  color: #007bff;
+  font-size: 0.85rem;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
 .modal-actions {
   display: flex;
   justify-content: flex-end;

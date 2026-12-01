@@ -225,19 +225,38 @@ def healthy_state():
     main._view_cooldown.clear()
 
 
-def _user_token(username="alice", password="password123"):
-    os.environ["JWT_SECRET"] = "test-secret"
-    main.auth._secret_cache.clear()
-    users = getattr(getattr(main.app.state, "db", None), "users", None)
-    if users is not None and users.find_one({"username": username}) is None:
-        users.insert_one(
-            {
-                "username": username,
-                "password_hash": main.auth.hash_password(password),
-                "createdAt": "2026-01-01T00:00:00",
+@pytest.fixture(autouse=True)
+def _mock_firebase(monkeypatch):
+    """Fake Firebase verification: `fb-<uid>` passes, others 401.
+
+    Uids starting with `unverified` decode as unverified (403 path).
+    """
+    from fastapi import HTTPException
+
+    def fake_verify(token):
+        t = (token or "").strip()
+        if t.startswith("fb-"):
+            uid = t[3:]
+            if not uid:
+                raise HTTPException(status_code=401, detail="Authentication required")
+            if uid.startswith("unverified"):
+                return {
+                    "uid": uid,
+                    "email": f"{uid}@example.com",
+                    "email_verified": False,
+                }
+            return {
+                "uid": uid,
+                "email": f"{uid}@example.com",
+                "email_verified": True,
             }
-        )
-    return main.auth.create_token(username)
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    monkeypatch.setattr(main.firebase_auth, "verify_id_token", fake_verify)
+
+
+def _user_token(username="alice", password="password123"):
+    return f"fb-{username}"
 
 
 def _req(host="1.2.3.4", xff=None, user="alice"):
@@ -398,67 +417,52 @@ def test_like_404_for_unknown_image(healthy_state):
     assert exc.value.status_code == 404
 
 
-def test_register_and_login_roundtrip(healthy_state):
-    main.app.state.db = FakeDB([])
+def test_legacy_auth_endpoints_are_gone(healthy_state):
+    with pytest.raises(HTTPException) as exc:
+        main.register_user()
+    assert exc.value.status_code == 410
+    with pytest.raises(HTTPException) as exc:
+        main.login_user()
+    assert exc.value.status_code == 410
 
-    created = main.register_user(
-        main.RegisterIn(username="carol", password="password123")
+
+def test_firebase_verified_like_roundtrip(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "fb.png", "createdAt": "2026-01-01T00:00:00"}]
     )
-    assert created.username == "carol"
-    assert created.token_type == "bearer"
-    assert main.auth.username_from_token(created.token) == "carol"
+    out = main.like_image("fb.png", _req(user="carol"))
+    assert out.likes == 1
+    assert out.liked is True
+    me = main.auth_me(_req(user="carol"))
+    assert me["uid"] == "carol"
 
-    logged_in = main.login_user(
-        main.LoginIn(username="carol", password="password123")
+
+def test_firebase_unverified_is_403(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "fb.png", "createdAt": "2026-01-01T00:00:00"}]
     )
-    assert logged_in.username == "carol"
-    assert main.auth.username_from_token(logged_in.token) == "carol"
-
-
-def test_register_duplicate_is_409(healthy_state):
-    main.app.state.db = FakeDB([])
-    main.register_user(main.RegisterIn(username="dave", password="password123"))
     with pytest.raises(HTTPException) as exc:
-        main.register_user(main.RegisterIn(username="dave", password="otherpass1"))
-    assert exc.value.status_code == 409
+        main.like_image("fb.png", _req(user="unverified-erin"))
+    assert exc.value.status_code == 403
 
 
-def test_login_wrong_password_is_401(healthy_state):
-    main.app.state.db = FakeDB([])
-    main.register_user(main.RegisterIn(username="erin", password="password123"))
+def test_firebase_bad_token_is_401(healthy_state):
+    main.app.state.db = FakeDB(
+        [{"name": "fb.png", "createdAt": "2026-01-01T00:00:00"}]
+    )
+    req = SimpleNamespace(
+        headers={"authorization": "Bearer garbage"},
+        client=SimpleNamespace(host="1.1.1.1"),
+    )
     with pytest.raises(HTTPException) as exc:
-        main.login_user(main.LoginIn(username="erin", password="wrongpass1"))
+        main.like_image("fb.png", req)
     assert exc.value.status_code == 401
-    with pytest.raises(HTTPException) as exc:
-        main.login_user(main.LoginIn(username="nobody", password="password123"))
-    assert exc.value.status_code == 401
-
-
-def test_register_validates_input(healthy_state):
-    import pydantic
-
-    main.app.state.db = FakeDB([])
-    with pytest.raises(pydantic.ValidationError):
-        main.RegisterIn(username="ab", password="password123")
-    with pytest.raises(pydantic.ValidationError):
-        main.RegisterIn(username="bad name!", password="password123")
-    with pytest.raises(pydantic.ValidationError):
-        main.RegisterIn(username="fine_name-1", password="short")
 
 
 def test_expired_token_is_401(healthy_state, monkeypatch):
-    import jwt as pyjwt
-
     main.app.state.db = FakeDB([])
-    monkeypatch.setenv("JWT_SECRET", "test-secret")
-    main.auth._secret_cache.clear()
-    stale = pyjwt.encode(
-        {"sub": "alice", "exp": datetime(2000, 1, 1)},
-        "test-secret",
-        algorithm="HS256",
-    )
     req = SimpleNamespace(
-        headers={"authorization": f"Bearer {stale}"},
+        headers={"authorization": "Bearer garbage"},
         client=SimpleNamespace(host="1.1.1.1"),
     )
     with pytest.raises(HTTPException) as exc:
@@ -1728,38 +1732,26 @@ class BoomInsertCollection(FakeCollection):
         raise self._exc
 
 
-def test_register_db_lookup_failure_is_503(healthy_state):
+def test_auth_me_upsert_failure_still_succeeds(healthy_state):
     main.app.state.db = FakeDB([])
     main.app.state.db.users = BoomImages([])
 
-    with pytest.raises(HTTPException) as exc:
-        main.register_user(main.RegisterIn(username="xena", password="password123"))
-    assert exc.value.status_code == 503
+    me = main.auth_me(_req(user="xena"))
+    assert me == {"uid": "xena", "email": "xena@example.com"}
 
 
-def test_register_insert_failure_is_503(healthy_state):
-    from pymongo.errors import DuplicateKeyError
-
+def test_auth_me_returns_uid(healthy_state):
     main.app.state.db = FakeDB([])
-    main.app.state.db.users = BoomInsertCollection(RuntimeError("timeout"))
-    with pytest.raises(HTTPException) as exc:
-        main.register_user(main.RegisterIn(username="xena", password="password123"))
-    assert exc.value.status_code == 503
-
-    main.app.state.db.users = BoomInsertCollection(
-        DuplicateKeyError("duplicate key")
-    )
-    with pytest.raises(HTTPException) as exc:
-        main.register_user(main.RegisterIn(username="yara", password="password123"))
-    assert exc.value.status_code == 409
+    me = main.auth_me(_req(user="carol"))
+    assert me == {"uid": "carol", "email": "carol@example.com"}
 
 
-def test_login_db_failure_is_503(healthy_state):
+def test_like_db_failure_is_503(healthy_state):
     main.app.state.db = FakeDB([])
-    main.app.state.db.users = BoomImages([])
+    main.app.state.db.images = BoomImages([])
 
     with pytest.raises(HTTPException) as exc:
-        main.login_user(main.LoginIn(username="xena", password="password123"))
+        main.like_image("a.png", _req(user="xena"))
     assert exc.value.status_code == 503
 
 
@@ -1784,84 +1776,14 @@ def test_jwt_secret_short_warns_but_used(monkeypatch, capsys):
     assert "short" in capsys.readouterr().out.lower()
 
 
-def test_reserved_usernames_rejected(healthy_state):
-    main.app.state.db = FakeDB([])
-    for name in ("anon", "Anonymous", "ANONYMOUS"):
-        with pytest.raises(HTTPException) as exc:
-            main.register_user(
-                main.RegisterIn(username=name, password="password123")
-            )
-        assert exc.value.status_code == 400
-    # Near-miss is fine.
-    out = main.register_user(
-        main.RegisterIn(username="anonx", password="password123")
-    )
-    assert out.username == "anonx"
-
-
-def test_index_retry_on_register(healthy_state, capsys):
-    class NoIndexCollection(FakeCollection):
-        def create_index(self, *args, **kwargs):
-            raise RuntimeError("mongo down")
-
-    main.auth._index_ready["users"] = False
-    main.app.state.db = FakeDB([])
-    main.app.state.db.users = NoIndexCollection([])
-
-    # Index can't be ensured: refuse with 503 rather than risk silent
-    # duplicates that would break the 409 contract.
-    with pytest.raises(HTTPException) as exc:
-        main.register_user(
-            main.RegisterIn(username="quinn", password="password123")
-        )
-    assert exc.value.status_code == 503
-    assert "unique index" in capsys.readouterr().out
-
-    # Once Mongo can create it, the flag sticks and later registers skip it.
-    main.auth._index_ready["users"] = False
-    main.app.state.db = FakeDB([])
-    out = main.register_user(
-        main.RegisterIn(username="ruth", password="password123")
-    )
-    assert out.username == "ruth"
-    assert main.auth._index_ready["users"] is True
-    assert main.app.state.db.users._index_created is True
-
-
-def test_reserved_username_token_rejected(healthy_state):
+def test_firebase_uids_are_distinct_voters(healthy_state):
     main.app.state.db = FakeDB(
         [{"name": "a.png", "createdAt": "2026-01-01T00:00:00"}]
     )
-    # A token minted before the reservation (or hand-crafted) for a
-    # reserved name must not authenticate, even with a valid signature.
-    # (_user_token call pins the test JWT secret.)
-    _user_token("alice")
-    import jwt as pyjwt
-
-    forged = pyjwt.encode({"sub": "anon"}, "test-secret", algorithm="HS256")
-    req = SimpleNamespace(
-        headers={"authorization": f"Bearer {forged}"},
-        client=SimpleNamespace(host="1.1.1.1"),
-    )
-    with pytest.raises(HTTPException) as exc:
-        main.like_image("a.png", req)
-    assert exc.value.status_code == 401
-
-
-def test_reserved_username_login_rejected(healthy_state):
-    main.app.state.db = FakeDB([])
-    main.app.state.db.users.insert_one(
-        {
-            "username": "anonymous",
-            "password_hash": main.auth.hash_password("password123"),
-            "createdAt": "2026-01-01T00:00:00",
-        }
-    )
-    with pytest.raises(HTTPException) as exc:
-        main.login_user(
-            main.LoginIn(username="anonymous", password="password123")
-        )
-    assert exc.value.status_code == 401
+    # Two different Firebase uids like independently (no shared bucket).
+    main.like_image("a.png", _req(user="alice"))
+    out = main.like_image("a.png", _req(user="bob"))
+    assert out.likes == 2
 
 
 class BoomFindCollection(FakeCollection):

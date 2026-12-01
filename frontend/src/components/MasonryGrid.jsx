@@ -7,10 +7,12 @@ import './MasonryGrid.css';
 // localStorage keys for the signed-in viewer (per-user liked sets + bearer
 // token). Anonymous viewers store nothing: the heart button sends
 // them to sign-in instead of toggling.
+// Firebase ID tokens are short-lived and refreshed by the SDK — the
+// gallery asks for a fresh one per like via getToken(), nothing stored.
 export const TOKEN_KEY = 'minios3:token';
 export const USER_KEY = 'minios3:user';
 
-const likedKeyFor = (username) => `minios3:liked:${username || 'anon'}`;
+const likedKeyFor = (userEmail) => `minios3:liked:${userEmail || 'anon'}`;
 
 const loadLiked = (username) => {
   const key = likedKeyFor(username);
@@ -59,7 +61,10 @@ const saveLiked = (username, liked) => {
 };
 
 const MasonryGrid = forwardRef((props, ref) => {
-  const { token, username, onRequireAuth, onAuthExpired } = props || {};
+  const { userEmail, getToken, onRequireAuth, onAuthExpired } = props || {};
+  // Back-compat for callers still passing legacy props.
+  const username = userEmail || props.username || null;
+  const token = props.token || null;
   const [images, setImages] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -157,7 +162,10 @@ const MasonryGrid = forwardRef((props, ref) => {
   const toggleLike = async (img) => {
     const name = img && img.name;
     if (!name || pendingRef.current.has(name)) return;
-    if (!token) {
+    const resolveToken = getToken
+      ? () => getToken()
+      : async () => token;
+    if (!username && !getToken && !token) {
       // Anonymous viewers can't like: prompt sign-in instead of POSTing.
       if (onRequireAuth) onRequireAuth();
       return;
@@ -190,16 +198,21 @@ const MasonryGrid = forwardRef((props, ref) => {
     );
 
     try {
+      const freshToken = await resolveToken();
+      if (!freshToken) {
+        if (onRequireAuth) onRequireAuth();
+        throw new Error('Signed out — please sign in again');
+      }
       const res = await fetch(
         `${API_BASE_URL}/images/${encodeURIComponent(name)}/${wasLiked ? 'unlike' : 'like'}`,
         {
           method: 'POST',
-          headers: { Authorization: `Bearer ${token}` },
+          headers: { Authorization: `Bearer ${freshToken}` },
         }
       );
-      if (res.status === 401) {
-        // Token expired or revoked: clear it so the header stops showing
-        // a signed-in user, then prompt a fresh sign-in. Rollback below.
+      if (res.status === 401 || res.status === 403) {
+        // Revoked/expired token or unverified email: force a fresh sign-in.
+        // Rollback below restores the optimistic heart.
         if (onAuthExpired) onAuthExpired();
         throw new Error('Signed out — please sign in again');
       }
