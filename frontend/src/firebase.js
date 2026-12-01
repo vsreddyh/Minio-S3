@@ -47,7 +47,9 @@ export async function fbLogin(email, password) {
 }
 
 export async function fbResendVerification() {
-  if (auth?.currentUser) await sendEmailVerification(auth.currentUser);
+  if (!auth?.currentUser)
+    throw new Error('Sign in first, then resend the verification email.');
+  await sendEmailVerification(auth.currentUser);
 }
 
 export async function fbSendPasswordReset(email) {

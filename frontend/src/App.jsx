@@ -35,9 +35,16 @@ function App() {
     }
   };
 
-  const handleAuthExpired = () => {
-    setUserEmail(null);
-    setShowAuth(true);
+  const handleAuthExpired = async () => {
+    // Token revoked/expired (401) or email unverified (403): drop the
+    // Firebase session so the next sign-in starts clean instead of
+    // re-sending the same rejected token, then prompt a fresh sign-in.
+    try {
+      await fbLogout();
+    } finally {
+      setUserEmail(null);
+      setShowAuth(true);
+    }
   };
 
   return (

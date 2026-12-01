@@ -25,6 +25,12 @@ export default function AuthModal({ initialMode = 'login', onClose, onAuth }) {
     e.preventDefault();
     setError(null);
     setInfo(null);
+    if (!FIREBASE_CONFIGURED) {
+      setError(
+        'Missing Firebase config — rebuild the frontend with your Firebase Web app keys.'
+      );
+      return;
+    }
     setBusy(true);
     try {
       if (mode === 'register') {
@@ -68,6 +74,12 @@ export default function AuthModal({ initialMode = 'login', onClose, onAuth }) {
     e.preventDefault();
     setError(null);
     setInfo(null);
+    if (!FIREBASE_CONFIGURED) {
+      setError(
+        'Missing Firebase config — rebuild the frontend with your Firebase Web app keys.'
+      );
+      return;
+    }
     setBusy(true);
     try {
       await fbSendPasswordReset(email.trim());
@@ -211,7 +223,7 @@ export default function AuthModal({ initialMode = 'login', onClose, onAuth }) {
             </form>
             {mode === 'login' && (
               <div className="modal-actions">
-                <button type="button" className="modal-cancel" onClick={resend} disabled={busy}>
+                <button type="button" className="modal-cancel" onClick={resend} disabled={busy || !FIREBASE_CONFIGURED}>
                   Resend verification email
                 </button>
               </div>

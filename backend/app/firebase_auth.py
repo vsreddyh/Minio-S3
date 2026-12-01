@@ -32,6 +32,29 @@ def project_id() -> str:
     return (os.getenv("FIREBASE_PROJECT_ID", "") or "").strip()
 
 
+def _credential():
+    """Service-account credential, or None for ADC.
+
+    Order: FIREBASE_CREDENTIALS_JSON > FIREBASE_CREDENTIALS_PATH >
+    /run/secrets/firebase.json (the docker-compose mount convention).
+    Entries that are not regular files (e.g. an empty directory Docker
+    creates when the host file is missing) are skipped instead of
+    crashing Certificate().
+    """
+    from firebase_admin import credentials
+
+    raw_json = os.getenv("FIREBASE_CREDENTIALS_JSON", "")
+    if raw_json.strip():
+        return credentials.Certificate(json.loads(raw_json))
+    for candidate in (
+        (os.getenv("FIREBASE_CREDENTIALS_PATH", "") or "").strip(),
+        "/run/secrets/firebase.json",
+    ):
+        if candidate and os.path.isfile(candidate):
+            return credentials.Certificate(candidate)
+    return None
+
+
 def _init_app():
     """Init firebase_admin once. Never raises; records error for 503s."""
     if _init_state["done"]:
@@ -39,23 +62,22 @@ def _init_app():
     _init_state["done"] = True
     try:
         import firebase_admin
-        from firebase_admin import credentials
     except Exception as e:
         _init_state["error"] = f"firebase-admin not installed ({e})"
         return
     try:
         if firebase_admin._apps:
             return
-        cred_json = os.getenv("FIREBASE_CREDENTIALS_JSON", "")
-        cred_path = os.getenv("FIREBASE_CREDENTIALS_PATH", "")
-        if cred_json.strip():
-            cred = credentials.Certificate(json.loads(cred_json))
-            firebase_admin.initialize_app(cred, {"projectId": project_id() or None})
-        elif cred_path.strip():
-            cred = credentials.Certificate(cred_path.strip())
-            firebase_admin.initialize_app(cred, {"projectId": project_id() or None})
+        cred = _credential()
+        pid = project_id() or None
+        if cred is not None:
+            firebase_admin.initialize_app(cred, {"projectId": pid} if pid else None)
+        elif pid:
+            # ADC credentials (GOOGLE_APPLICATION_CREDENTIALS / metadata)
+            # with an explicit project id — initialize_app() alone would
+            # ignore FIREBASE_PROJECT_ID and fail to ascertain one.
+            firebase_admin.initialize_app(None, {"projectId": pid})
         else:
-            # ADC (GOOGLE_APPLICATION_CREDENTIALS or GCP metadata).
             firebase_admin.initialize_app()
     except Exception as e:
         _init_state["error"] = str(e)
