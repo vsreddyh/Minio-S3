@@ -1,6 +1,6 @@
 name: opencode-review
 
-# Automatic PR review ONLY by Muse Spark 1.3 Contributor via the OpenCode
+# Automatic PR review ONLY by Hy4 Flash via the OpenCode
 # GitHub action (https://opencode.ai/docs/github/ - Pull Request Example).
 # Trigger is pull_request only: no /oc comment commands, no issue triage,
 # no schedules. Review-only: contents:read so it cannot push code; it posts
@@ -44,7 +44,7 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          model: opencode-go/muse-spark-1.3-contributor
+          model: opencode-go/hy4-flash
           use_github_token: true
           prompt: |
             Review this pull request for behaviour-level problems, including
